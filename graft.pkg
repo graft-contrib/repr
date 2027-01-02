@@ -1,0 +1,7 @@
+export_macros = "./macros"
+mbt_compat = "strict"
+
+uses {
+  "./macros" @repr,
+  "./internal/macros" @repr_gen,
+}

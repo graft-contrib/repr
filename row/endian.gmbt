@@ -1,0 +1,264 @@
+///|
+/// Runtime byte-order context threaded via `using (endian : ByteOrder)` / `given`.
+#derive(Eq, Debug)
+pub(all) enum ByteOrder {
+  Little
+  Big
+}
+
+///|
+/// Reads a `UInt16` from `r` at `off` honoring ambient `using (endian : ByteOrder)`.
+pub fn read_u16_endian(r : @repr.ReadSlice, off : Int32) using (
+  endian : ByteOrder,
+) -> UInt16 raise @repr.ReprError {
+  match endian {
+    Little => r.u16_le(off)
+    Big => r.u16_be(off)
+  }
+}
+
+///|
+/// Writes a `UInt16` to `w` at `off` honoring ambient `using (endian : ByteOrder)`.
+pub fn write_u16_endian(w : @repr.WriteSlice, off : Int32, v : UInt16) using (
+  endian : ByteOrder,
+) -> Unit raise @repr.ReprError {
+  match endian {
+    Little => w.u16_le(off, v)
+    Big => w.u16_be(off, v)
+  }
+}
+
+///|
+/// Reads a `UInt32` from `r` at `off` honoring ambient `using (endian : ByteOrder)`.
+pub fn read_u32_endian(r : @repr.ReadSlice, off : Int32) using (
+  endian : ByteOrder,
+) -> UInt32 raise @repr.ReprError {
+  match endian {
+    Little => r.u32_le(off)
+    Big => r.u32_be(off)
+  }
+}
+
+///|
+/// Writes a `UInt32` to `w` at `off` honoring ambient `using (endian : ByteOrder)`.
+pub fn write_u32_endian(w : @repr.WriteSlice, off : Int32, v : UInt32) using (
+  endian : ByteOrder,
+) -> Unit raise @repr.ReprError {
+  match endian {
+    Little => w.u32_le(off, v)
+    Big => w.u32_be(off, v)
+  }
+}
+
+///|
+/// Reads a `UInt64` from `r` at `off` honoring ambient `using (endian : ByteOrder)`.
+pub fn read_u64_endian(r : @repr.ReadSlice, off : Int32) using (
+  endian : ByteOrder,
+) -> UInt64 raise @repr.ReprError {
+  match endian {
+    Little => r.u64_le(off)
+    Big => r.u64_be(off)
+  }
+}
+
+///|
+/// Writes a `UInt64` to `w` at `off` honoring ambient `using (endian : ByteOrder)`.
+pub fn write_u64_endian(w : @repr.WriteSlice, off : Int32, v : UInt64) using (
+  endian : ByteOrder,
+) -> Unit raise @repr.ReprError {
+  match endian {
+    Little => w.u64_le(off, v)
+    Big => w.u64_be(off, v)
+  }
+}
+
+///|
+/// Writes an `@repr.EndianFixed` scalar at `off` using ambient `ByteOrder`.
+pub fn[T : @repr.EndianFixed] write_endian_at(
+  w : @repr.WriteSlice,
+  off : Int32,
+  value : T,
+) using (endian : ByteOrder) -> Unit raise @repr.ReprError {
+  let sub = w.sub(off, (@repr.Type : @repr.Type[T]).size())
+  match endian {
+    Little => @repr.Fixed::encode_fixed(value, sub)
+    Big => @repr.EndianFixed::encode_be_fixed(value, sub)
+  }
+}
+
+///|
+/// Reads an `@repr.EndianFixed` scalar at `off` using ambient `ByteOrder`.
+pub fn[T : @repr.EndianFixed] read_endian_at(
+  r : @repr.ReadSlice,
+  off : Int32,
+) using (endian : ByteOrder) -> T raise @repr.ReprError {
+  let sub = r.sub(off, (@repr.Type : @repr.Type[T]).size())
+  match endian {
+    Little => @repr.Fixed::decode_fixed(sub)
+    Big => @repr.EndianFixed::decode_be_fixed(sub)
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[R : NamedTuple, const Off : Int] write_endian_c_row_at(
+  ws : @repr.WriteSlice,
+  row : R,
+) using (
+  endian : ByteOrder,
+) -> Unit raise @repr.ReprError where All[R, @repr.EndianFixed] {
+  #inline match R {
+    #() => ()
+    #(K : V, ..Rest) => {
+      let (v, rest) = @tuple.split_head(row)
+      write_endian_at(ws, @tuple.const_int[AlignUp[Off, ScalarAlign[V]]](), v)
+      write_endian_c_row_at[Rest, AlignUp[Off, ScalarAlign[V]] + ScalarSize[V]](
+        ws,
+        rest,
+      )
+    }
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[R : NamedTuple, const Off : Int] read_endian_c_row_at(
+  rs : @repr.ReadSlice,
+) using (
+  endian : ByteOrder,
+) -> R raise @repr.ReprError where All[R, @repr.EndianFixed] {
+  #inline match R {
+    #() => #()
+    #(K : V, ..Rest) => {
+      let v : V = read_endian_at(
+        rs,
+        @tuple.const_int[AlignUp[Off, ScalarAlign[V]]](),
+      )
+      let rest : Rest = read_endian_c_row_at[Rest, AlignUp[Off, ScalarAlign[V]] + ScalarSize[V]](
+        rs,
+      )
+      @tuple.cons_named[K](v, rest)
+    }
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[P : Tuple, const Off : Int] write_endian_c_tuple_at(
+  ws : @repr.WriteSlice,
+  tup : P,
+) using (
+  endian : ByteOrder,
+) -> Unit raise @repr.ReprError where All[P, @repr.EndianFixed] {
+  #inline match P {
+    () => ()
+    (H, ..Tail) => {
+      let (h, tail) = @tuple.split_head(tup)
+      write_endian_at(ws, @tuple.const_int[AlignUp[Off, ScalarAlign[H]]](), h)
+      write_endian_c_tuple_at[Tail, AlignUp[Off, ScalarAlign[H]] + ScalarSize[H]](
+        ws,
+        tail,
+      )
+    }
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[P : Tuple, const Off : Int] read_endian_c_tuple_at(
+  rs : @repr.ReadSlice,
+) using (
+  endian : ByteOrder,
+) -> P raise @repr.ReprError where All[P, @repr.EndianFixed] {
+  #inline match P {
+    () => ()
+    (H, ..Tail) => {
+      let h : H = read_endian_at(
+        rs,
+        @tuple.const_int[AlignUp[Off, ScalarAlign[H]]](),
+      )
+      let tail : Tail = read_endian_c_tuple_at[Tail, AlignUp[Off, ScalarAlign[H]] + ScalarSize[H]](
+        rs,
+      )
+      @tuple.cons_head(h, tail)
+    }
+  }
+}
+
+///|
+/// Encodes a `NamedTuple` row into C-ABI fixed bytes using compile-time
+/// offsets and ambient `using (endian : ByteOrder)`.
+#graft.monomorph
+pub fn[R : NamedTuple] encode_endian_c_row(row : R) using (
+  endian : ByteOrder,
+) -> Bytes raise @repr.ReprError where All[R, @repr.EndianFixed] {
+  let buf = FixedArray::make(@tuple.const_int[StaticSize[R]](), b'\x00')
+  let ws = @repr.WriteSlice::from_array(buf)
+  write_endian_c_row_at[R, 0](ws, row)
+  buf.unsafe_reinterpret_as_bytes()
+}
+
+///|
+/// Decodes a `NamedTuple` row from C-ABI fixed bytes using compile-time
+/// offsets and ambient `using (endian : ByteOrder)`.
+#graft.monomorph
+pub fn[R : NamedTuple] decode_endian_c_row(bytes : Bytes) using (
+  endian : ByteOrder,
+) -> R raise @repr.ReprError where All[R, @repr.EndianFixed] {
+  let expected = @tuple.const_int[StaticSize[R]]()
+  if bytes.length() != expected {
+    raise @repr.LengthMismatch(expected~, actual=bytes.length())
+  }
+  read_endian_c_row_at[R, 0](@repr.ReadSlice::from_bytes(bytes))
+}
+
+///|
+/// Encodes an accessible `pub(all) struct` `T` (record or tuple struct) into
+/// C-ABI fixed bytes using compile-time offsets and ambient `ByteOrder`.
+#graft.monomorph
+pub fn[T] encode_endian_c_struct(value : T) using (
+  endian : ByteOrder,
+) -> Bytes raise @repr.ReprError where All[FromStruct[T], @repr.EndianFixed] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => encode_endian_c_row[R](@tuple.from_struct(value))
+    P : Tuple => {
+      let buf = FixedArray::make(@tuple.const_int[StaticSize[P]](), b'\x00')
+      let ws = @repr.WriteSlice::from_array(buf)
+      write_endian_c_tuple_at[P, 0](ws, @tuple.from_struct(value))
+      buf.unsafe_reinterpret_as_bytes()
+    }
+    _ =>
+      @graft.compile_error!(
+        "encode_endian_c_struct requires an accessible struct whose FromStruct[T] is a NamedTuple or Tuple",
+      )
+  }
+}
+
+///|
+/// Decodes an accessible `pub(all) struct` `T` (record or tuple struct) from
+/// C-ABI fixed bytes using compile-time offsets and ambient `ByteOrder`.
+#graft.monomorph
+pub fn[T] decode_endian_c_struct(bytes : Bytes) using (
+  endian : ByteOrder,
+) -> T raise @repr.ReprError where All[FromStruct[T], @repr.EndianFixed] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => @tuple.to_struct[T](decode_endian_c_row[R](bytes))
+    P : Tuple => {
+      let expected = @tuple.const_int[StaticSize[P]]()
+      if bytes.length() != expected {
+        raise @repr.LengthMismatch(expected~, actual=bytes.length())
+      }
+      @tuple.to_struct[T](
+        read_endian_c_tuple_at[P, 0](@repr.ReadSlice::from_bytes(bytes)),
+      )
+    }
+    _ =>
+      @graft.compile_error!(
+        "decode_endian_c_struct requires an accessible struct whose FromStruct[T] is a NamedTuple or Tuple",
+      )
+  }
+}

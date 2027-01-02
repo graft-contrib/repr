@@ -1,0 +1,659 @@
+///|
+#inline(never)
+fn raise_oob(
+  offset : Int32,
+  need : Int32,
+  available : Int32,
+) -> Unit raise ReprError {
+  raise OutOfBounds(offset~, need~, available~)
+}
+
+///|
+#inline(never)
+fn raise_invalid_len(n : Int32) -> Unit raise ReprError {
+  raise InvalidLength(n)
+}
+
+///|
+#inline(never)
+fn[T] raise_invalid_bool(b : Byte) -> T raise ReprError {
+  raise InvalidBool(b)
+}
+
+///|
+#inline(never)
+fn[T] raise_invalid_char(code : UInt32) -> T raise ReprError {
+  raise InvalidChar(code)
+}
+
+///|
+#inline(never)
+fn raise_overflow() -> Unit raise ReprError {
+  raise Overflow
+}
+
+///|
+fn resolve_window_bounds(avail : Int32, offset : Int32, length : Int32?) -> #(
+  base : Int32,
+  len : Int32,
+) raise ReprError {
+  if offset < 0 || offset > avail {
+    raise_oob(offset, 0, avail)
+  }
+  let len = match length {
+    None => avail - offset
+    Some(n) => {
+      if n < 0 {
+        raise_invalid_len(n)
+      }
+      if n > avail - offset {
+        raise_oob(offset, n, avail)
+      }
+      n
+    }
+  }
+  #(base = offset, len~)
+}
+
+///|
+fn checked_array_span(l : Layout, count : Int32, aligned : Bool) -> #(
+  stride : Int32,
+  total : Int32,
+) raise ReprError {
+  let stride = if aligned { align_up(l.size(), l.align()) } else { l.size() }
+  if stride == 0 {
+    raise_limit(.ZeroSizedSeq)
+  }
+  let total_i64 = stride.to_int64() * count.to_int64()
+  if total_i64 > 0x7FFF_FFFFL {
+    raise_overflow()
+  }
+  #(stride~, total = total_i64.to_int())
+}
+
+///|
+#inline
+fn validate_unicode_scalar(code : UInt32) -> Char raise ReprError {
+  if code > 0x10FFFFU || (code >= 0xD800U && code <= 0xDFFFU) {
+    return raise_invalid_char(code)
+  }
+  code.reinterpret_as_int().unsafe_to_char()
+}
+
+///|
+/// Zero-copy, stack-allocated (`#valtype`), bounds-checked read-only window
+/// over a `Bytes`, `BytesView`, or `FixedArray[Byte]`.
+///
+/// Passed pre-sliced to exact `T::layout().size()` into `Fixed::decode_fixed`,
+/// eliminating truncated-buffer bugs and offset overflow arithmetic.
+#valtype
+struct ReadSlice {
+  data : Bytes
+  base : Int32
+  len : Int32
+}
+
+///|
+#inline
+pub fn ReadSlice::from_bytes(bytes : Bytes) -> ReadSlice {
+  { data: bytes, base: 0, len: bytes.length(), }
+}
+
+///|
+/// Creates a bounds-checked `ReadSlice` over a sub-range of `bytes`.
+#inline
+pub fn ReadSlice::from_bytes_range(
+  bytes : Bytes,
+  offset~ : Int32 = 0,
+  length? : Int32,
+) -> ReadSlice raise ReprError {
+  let #(base~, len~) = resolve_window_bounds(bytes.length(), offset, length)
+  { data: bytes, base, len, }
+}
+
+///|
+/// Creates a zero-copy `ReadSlice` from an `ArrayView[Byte]`.
+/// Aliasing contract: external mutation of the backing array invalidates reads.
+#inline
+pub fn ReadSlice::from_array_view(view : ArrayView[Byte]) -> ReadSlice {
+  let len = view.length()
+  if len == 0 {
+    return { data: b"", base: 0, len: 0, }
+  }
+  let tmp = FixedArray::make(len, b'\x00')
+  for i in 0..<len {
+    tmp.unsafe_set(i, view[i])
+  }
+  { data: tmp.unsafe_reinterpret_as_bytes(), base: 0, len, }
+}
+
+///|
+#inline
+pub fn ReadSlice::from_view(view : BytesView) -> ReadSlice {
+  { data: view.data(), base: view.start_offset(), len: view.length(), }
+}
+
+///|
+/// Creates a zero-copy, bounds-checked read window over `data`.
+/// Aliasing contract: mutating `data` externally while this slice is live invalidates reads.
+#inline
+pub fn ReadSlice::from_array(
+  data : FixedArray[Byte],
+  offset~ : Int32 = 0,
+  length? : Int32,
+) -> ReadSlice raise ReprError {
+  let #(base~, len~) = resolve_window_bounds(data.length(), offset, length)
+  // SAFETY: `ReadSlice` exposes strictly read-only access and `bytes()` always
+  // copies into an independent allocation so `self.data` never escapes.
+  { data: data.unsafe_reinterpret_as_bytes(), base, len, }
+}
+
+///|
+#inline
+pub fn ReadSlice::length(self : ReadSlice) -> Int32 {
+  self.len
+}
+
+///|
+#inline
+fn ReadSlice::check(
+  self : ReadSlice,
+  offset : Int32,
+  need : Int32,
+) -> Unit raise ReprError {
+  if offset < 0 || need < 0 || offset > self.len - need {
+    raise_oob(offset, need, self.len)
+  }
+}
+
+///|
+#inline
+fn ReadSlice::check_pos(
+  self : ReadSlice,
+  offset : Int32,
+  need : Int32,
+) -> Unit raise ReprError {
+  if offset < 0 || offset > self.len - need {
+    raise_oob(offset, need, self.len)
+  }
+}
+
+///|
+#inline
+fn ReadSlice::raw_byte(self : ReadSlice, offset : Int32) -> Byte {
+  self.data.unsafe_get(self.base + offset)
+}
+
+///|
+#inline
+fn ReadSlice::bool_unchecked(
+  self : ReadSlice,
+  offset : Int32,
+) -> Bool raise ReprError {
+  let b = self.raw_byte(offset)
+  if b == b'\x00' {
+    false
+  } else if b == b'\x01' { true } else { raise_invalid_bool(b) }
+}
+
+///|
+fn ReadSlice::bytes_unchecked(
+  self : ReadSlice,
+  offset : Int32,
+  len : Int32,
+) -> Bytes {
+  if len == 0 {
+    return b""
+  }
+  let dst = FixedArray::make(len, b'\x00')
+  dst.blit_from_bytes(0, self.data, self.base + offset, len)
+  dst.unsafe_reinterpret_as_bytes()
+}
+
+///|
+/// Returns a pre-validated sub-window `[offset, offset + length)`.
+#inline
+pub fn ReadSlice::sub(
+  self : ReadSlice,
+  offset : Int32,
+  length : Int32,
+) -> ReadSlice raise ReprError {
+  if length < 0 {
+    raise_invalid_len(length)
+  }
+  self.check(offset, length)
+  { data: self.data, base: self.base + offset, len: length, }
+}
+
+///|
+#inline
+pub fn ReadSlice::u8(self : ReadSlice, offset : Int32) -> Byte raise ReprError {
+  self.check_pos(offset, 1)
+  self.raw_byte(offset)
+}
+
+///|
+/// Reads a canonical `Bool` byte (`0x00` = `false`, `0x01` = `true`).
+/// Rejects any other byte with `ReprError::InvalidBool`.
+#inline
+pub fn ReadSlice::bool(
+  self : ReadSlice,
+  offset : Int32,
+) -> Bool raise ReprError {
+  self.check_pos(offset, 1)
+  self.bool_unchecked(offset)
+}
+
+///|
+/// Reads a boolean byte (`0x00` = `false`, any non-zero = `true`).
+#inline
+pub fn ReadSlice::c_bool(
+  self : ReadSlice,
+  offset : Int32,
+) -> Bool raise ReprError {
+  self.check_pos(offset, 1)
+  self.raw_byte(offset) != b'\x00'
+}
+
+///|
+pub fn ReadSlice::bytes(
+  self : ReadSlice,
+  offset : Int32,
+  len : Int32,
+) -> Bytes raise ReprError {
+  self.check(offset, len)
+  self.bytes_unchecked(offset, len)
+}
+
+///|
+#inline
+pub fn[T : Fixed] ReadSlice::fixed(
+  self : ReadSlice,
+  offset : Int32,
+) -> T raise ReprError {
+  T::decode_fixed(self.sub(offset, T::layout().size))
+}
+
+///|
+/// Reads exactly `len` raw bytes from `offset` (raising `InvalidLength` if `len < 0`).
+pub fn ReadSlice::bytes_exact(
+  self : ReadSlice,
+  offset : Int32,
+  len : Int32,
+) -> Bytes raise ReprError {
+  if len < 0 {
+    raise_invalid_len(len)
+  }
+  self.check(offset, len)
+  self.bytes_unchecked(offset, len)
+}
+
+///|
+/// Decodes `count` contiguous C-aligned `T` elements starting at `offset`.
+pub fn[T : Fixed] ReadSlice::fixed_array(
+  self : ReadSlice,
+  offset : Int32,
+  count : Int32,
+) -> Array[T] raise ReprError {
+  if count < 0 {
+    raise_invalid_len(count)
+  }
+  if count == 0 {
+    return []
+  }
+  let l = T::layout()
+  let #(stride~, total~) = checked_array_span(l, count, true)
+  self.check(offset, total)
+  let out : Array[T] = Array(capacity=count.min(1024))
+  for i in 0..<count {
+    out.push(T::decode_fixed(self.sub(offset + i * stride, l.size())))
+  }
+  out
+}
+
+///|
+/// Returns `true` when every byte in `[offset, offset + len)` is `0x00`.
+pub fn ReadSlice::is_zero_range(
+  self : ReadSlice,
+  offset : Int32,
+  len : Int32,
+) -> Bool raise ReprError {
+  if len < 0 {
+    raise_invalid_len(len)
+  }
+  self.check(offset, len)
+  let p = self.base + offset
+  let mut i = 0
+  while len - i >= 8 {
+    if self.data.unsafe_read_uint64_le(p + i) != 0UL {
+      return false
+    }
+    i += 8
+  }
+  while i < len {
+    if self.data.unsafe_get(p + i) != b'\x00' {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+///|
+/// Returns a sequential cursor using C ABI natural alignment.
+pub fn ReadSlice::c_cursor(self : ReadSlice) -> ReadCursor {
+  { slice: self, aligned: true, pos: 0, }
+}
+
+///|
+/// Returns a sequential cursor with zero padding (packed layout).
+pub fn ReadSlice::packed_cursor(self : ReadSlice) -> ReadCursor {
+  { slice: self, aligned: false, pos: 0, }
+}
+
+///|
+/// Zero-copy, stack-allocated (`#valtype`), bounds-checked mutable window over
+/// a `FixedArray[Byte]`.
+///
+/// All multi-byte writers verify total range before mutating any byte,
+/// preventing partial-write corruption on `OutOfBounds`.
+#valtype
+struct WriteSlice {
+  data : FixedArray[Byte]
+  base : Int32
+  len : Int32
+}
+
+///|
+#inline
+pub fn WriteSlice::from_array(
+  data : FixedArray[Byte],
+  offset~ : Int32 = 0,
+  length? : Int32,
+) -> WriteSlice raise ReprError {
+  let #(base~, len~) = resolve_window_bounds(data.length(), offset, length)
+  { data, base, len, }
+}
+
+///|
+#inline
+pub fn WriteSlice::length(self : WriteSlice) -> Int32 {
+  self.len
+}
+
+///|
+#inline
+fn WriteSlice::check(
+  self : WriteSlice,
+  offset : Int32,
+  need : Int32,
+) -> Unit raise ReprError {
+  if offset < 0 || need < 0 || offset > self.len - need {
+    raise_oob(offset, need, self.len)
+  }
+}
+
+///|
+#inline
+fn WriteSlice::check_pos(
+  self : WriteSlice,
+  offset : Int32,
+  need : Int32,
+) -> Unit raise ReprError {
+  if offset < 0 || offset > self.len - need {
+    raise_oob(offset, need, self.len)
+  }
+}
+
+///|
+#inline
+fn WriteSlice::bytes_unchecked(
+  self : WriteSlice,
+  offset : Int32,
+  src : BytesView,
+) -> Unit {
+  let len = src.length()
+  if len > 0 {
+    self.data.blit_from_bytes(
+      self.base + offset,
+      src.data(),
+      src.start_offset(),
+      len,
+    )
+  }
+}
+
+///|
+#inline
+fn WriteSlice::zero_range_unchecked(
+  self : WriteSlice,
+  offset : Int32,
+  len : Int32,
+) -> Unit {
+  if len <= 0 {
+    return
+  }
+  let p = self.base + offset
+  match len {
+    1 => self.data.unsafe_set(p, b'\x00')
+    2 => self.data.unsafe_write_uint16_le(p, 0)
+    3 => {
+      self.data.unsafe_write_uint16_le(p, 0)
+      self.data.unsafe_set(p + 2, b'\x00')
+    }
+    4 => self.data.unsafe_write_uint32_le(p, 0U)
+    _ =>
+      if len <= 8 {
+        self.data.unsafe_write_uint32_le(p, 0U)
+        self.data.unsafe_write_uint32_le(p + len - 4, 0U)
+      } else {
+        self.data.fill(b'\x00', start=p, end=p + len)
+      }
+  }
+}
+
+///|
+/// Returns a pre-validated mutable sub-window `[offset, offset + length)`.
+#inline
+pub fn WriteSlice::sub(
+  self : WriteSlice,
+  offset : Int32,
+  length : Int32,
+) -> WriteSlice raise ReprError {
+  self.check(offset, length)
+  { data: self.data, base: self.base + offset, len: length, }
+}
+
+///|
+/// Copies this window's bytes into a new immutable `Bytes`.
+pub fn WriteSlice::to_bytes(self : WriteSlice) -> Bytes {
+  if self.len == 0 {
+    return b""
+  }
+  let out = FixedArray::make(self.len, b'\x00')
+  out.unsafe_blit(0, self.data, self.base, self.len)
+  out.unsafe_reinterpret_as_bytes()
+}
+
+///|
+#inline
+pub fn WriteSlice::u8(
+  self : WriteSlice,
+  offset : Int32,
+  v : Byte,
+) -> Unit raise ReprError {
+  self.check_pos(offset, 1)
+  self.data.unsafe_set(self.base + offset, v)
+}
+
+///|
+#inline
+pub fn WriteSlice::bool(
+  self : WriteSlice,
+  offset : Int32,
+  v : Bool,
+) -> Unit raise ReprError {
+  self.u8(offset, if v { b'\x01' } else { b'\x00' })
+}
+
+///|
+#inline
+pub fn WriteSlice::bytes(
+  self : WriteSlice,
+  offset : Int32,
+  src : BytesView,
+) -> Unit raise ReprError {
+  self.check(offset, src.length())
+  self.bytes_unchecked(offset, src)
+}
+
+///|
+#inline
+pub fn[T : Fixed] WriteSlice::fixed(
+  self : WriteSlice,
+  offset : Int32,
+  value : T,
+) -> Unit raise ReprError {
+  T::encode_fixed(value, self.sub(offset, T::layout().size))
+}
+
+///|
+/// Copies all bytes from `src` into `self` starting at `offset`.
+pub fn WriteSlice::copy_from(
+  self : WriteSlice,
+  offset : Int32,
+  src : ReadSlice,
+) -> Unit raise ReprError {
+  self.check(offset, src.len)
+  if src.len > 0 {
+    self.data.blit_from_bytes(self.base + offset, src.data, src.base, src.len)
+  }
+}
+
+///|
+/// Writes `src` at `offset`, requiring `src.length() == expected_len`.
+pub fn WriteSlice::bytes_exact(
+  self : WriteSlice,
+  offset : Int32,
+  expected_len : Int32,
+  src : BytesView,
+) -> Unit raise ReprError {
+  if expected_len < 0 {
+    raise_invalid_len(expected_len)
+  }
+  let actual = src.length()
+  if actual != expected_len {
+    raise LengthMismatch(expected=expected_len, actual~)
+  }
+  self.check(offset, expected_len)
+  if expected_len > 0 {
+    self.data.blit_from_bytes(
+      self.base + offset,
+      src.data(),
+      src.start_offset(),
+      expected_len,
+    )
+  }
+}
+
+///|
+fn[T : Fixed] WriteSlice::encode_strided_elems(
+  self : WriteSlice,
+  offset : Int32,
+  elem_size : Int32,
+  stride : Int32,
+  values : ArrayView[T],
+) -> Unit raise ReprError {
+  for i in 0..<values.length() {
+    let elem_off = offset + i * stride
+    T::encode_fixed(values[i], self.sub(elem_off, elem_size))
+    if stride > elem_size {
+      self.zero_range_unchecked(elem_off + elem_size, stride - elem_size)
+    }
+  }
+}
+
+///|
+/// Encodes `values` as a fixed-length C-aligned inline array at `offset`,
+/// requiring `values.length() == expected_count` and zeroing inter-element padding.
+pub fn[T : Fixed] WriteSlice::fixed_array(
+  self : WriteSlice,
+  offset : Int32,
+  expected_count : Int32,
+  values : ArrayView[T],
+) -> Unit raise ReprError {
+  if expected_count < 0 {
+    raise_invalid_len(expected_count)
+  }
+  let actual = values.length()
+  if actual != expected_count {
+    raise LengthMismatch(expected=expected_count, actual~)
+  }
+  if actual == 0 {
+    return
+  }
+  let l = T::layout()
+  let #(stride~, total~) = checked_array_span(l, actual, true)
+  self.check(offset, total)
+  self.encode_strided_elems(offset, l.size(), stride, values)
+}
+
+///|
+/// Encodes a union variant `value` into `[offset, offset + union_size)` and
+/// deterministically zeroes the remaining `union_size - T::layout().size()` bytes.
+pub fn[T : Fixed] WriteSlice::write_union_variant(
+  self : WriteSlice,
+  offset : Int32,
+  union_size : Int32,
+  value : T,
+) -> Unit raise ReprError {
+  if union_size < 0 {
+    raise_invalid_len(union_size)
+  }
+  let vsz = T::layout().size()
+  if vsz > union_size {
+    raise OutOfBounds(offset~, need=vsz, available=union_size)
+  }
+  self.check(offset, union_size)
+  T::encode_fixed(value, self.sub(offset, vsz))
+  if union_size > vsz {
+    self.zero_range_unchecked(offset + vsz, union_size - vsz)
+  }
+}
+
+///|
+#inline
+pub fn WriteSlice::zero_range(
+  self : WriteSlice,
+  offset : Int32,
+  len : Int32,
+) -> Unit raise ReprError {
+  if len < 0 {
+    raise_invalid_len(len)
+  }
+  self.check(offset, len)
+  self.zero_range_unchecked(offset, len)
+}
+
+///|
+#inline
+pub fn WriteSlice::zero_all(self : WriteSlice) -> Unit {
+  self.zero_range_unchecked(0, self.len)
+}
+
+///|
+/// Returns a sequential cursor using C ABI natural alignment and automatic
+/// zero-padding between fields.
+pub fn WriteSlice::c_cursor(self : WriteSlice) -> WriteCursor {
+  { slice: self, aligned: true, pos: 0, }
+}
+
+///|
+/// Returns a sequential cursor with zero padding (packed layout).
+pub fn WriteSlice::packed_cursor(self : WriteSlice) -> WriteCursor {
+  { slice: self, aligned: false, pos: 0, }
+}
+
+// Multi-byte little-endian and big-endian `ReadSlice` / `WriteSlice` scalar
+// codecs generated at compile time by `repr/internal/macros`.
+const SliceEndianCodecs = @repr_gen.slice_endian_codecs! {}

@@ -1,0 +1,9 @@
+import {
+  "graft-contrib/repr",
+}
+
+import {
+  "graft-contrib/repr",
+} for "test"
+
+pkgtype(kind: "library")

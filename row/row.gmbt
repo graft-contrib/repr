@@ -1,0 +1,614 @@
+///|
+/// Zero-macro structural `Fixed` and `Wire` codecs and runtime `StructLayout`
+/// helpers over `NamedTuple` rows and accessible `pub(all) struct`s.
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[R : NamedTuple] collect_fixed_layouts(
+  out : Array[@repr.Layout],
+) -> Unit where All[R, @repr.Fixed] {
+  #inline match R {
+    #() => ()
+    #(K : V, ..Rest) => {
+      out.push((@repr.Type : @repr.Type[V]).layout())
+      collect_fixed_layouts[Rest](out)
+    }
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[P : Tuple] collect_fixed_tuple_layouts(
+  out : Array[@repr.Layout],
+) -> Unit where All[P, @repr.Fixed] {
+  #inline match P {
+    () => ()
+    (H, ..Tail) => {
+      out.push((@repr.Type : @repr.Type[H]).layout())
+      collect_fixed_tuple_layouts[Tail](out)
+    }
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[P : Tuple] tuple_c_layout(
+  min_align~ : Int32 = 1,
+) -> @repr.StructLayout raise @repr.ReprError where All[P, @repr.Fixed] {
+  let layouts : Array[@repr.Layout] = []
+  collect_fixed_tuple_layouts[P](layouts)
+  @repr.StructLayout::c(layouts[:], min_align~)
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[P : Tuple] tuple_packed_layout() -> @repr.StructLayout raise @repr.ReprError where All[P, @repr.Fixed] {
+  let layouts : Array[@repr.Layout] = []
+  collect_fixed_tuple_layouts[P](layouts)
+  @repr.StructLayout::packed(layouts[:])
+}
+
+///|
+/// Computes the runtime C-ABI `@repr.StructLayout` (with optional `min_align`)
+/// for a `NamedTuple` row whose fields all implement `@repr.Fixed`.
+#graft.monomorph
+pub fn[R : NamedTuple] row_c_layout(
+  min_align~ : Int32 = 1,
+) -> @repr.StructLayout raise @repr.ReprError where All[R, @repr.Fixed] {
+  let layouts : Array[@repr.Layout] = []
+  collect_fixed_layouts[R](layouts)
+  @repr.StructLayout::c(layouts[:], min_align~)
+}
+
+///|
+/// Computes the runtime C-ABI `@repr.StructLayout` for an accessible
+/// `pub(all) struct` `T` (record or tuple struct).
+#graft.monomorph
+pub fn[T] struct_c_layout(
+  min_align~ : Int32 = 1,
+) -> @repr.StructLayout raise @repr.ReprError where All[FromStruct[T], @repr.Fixed] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => row_c_layout[R](min_align~)
+    P : Tuple => tuple_c_layout[P](min_align~)
+    _ =>
+      @graft.compile_error!(
+        "struct_c_layout requires an accessible struct whose FromStruct[T] is a NamedTuple or Tuple",
+      )
+  }
+}
+
+///|
+/// Computes the runtime packed `@repr.StructLayout` for a `NamedTuple` row
+/// whose fields all implement `@repr.Fixed`.
+#graft.monomorph
+pub fn[R : NamedTuple] row_packed_layout() -> @repr.StructLayout raise @repr.ReprError where All[R, @repr.Fixed] {
+  let layouts : Array[@repr.Layout] = []
+  collect_fixed_layouts[R](layouts)
+  @repr.StructLayout::packed(layouts[:])
+}
+
+///|
+/// Computes the runtime packed `@repr.StructLayout` for an accessible
+/// `pub(all) struct` `T` (record or tuple struct).
+#graft.monomorph
+pub fn[T] struct_packed_layout() -> @repr.StructLayout raise @repr.ReprError where All[FromStruct[T], @repr.Fixed] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => row_packed_layout[R]()
+    P : Tuple => tuple_packed_layout[P]()
+    _ =>
+      @graft.compile_error!(
+        "struct_packed_layout requires an accessible struct whose FromStruct[T] is a NamedTuple or Tuple",
+      )
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[R : NamedTuple, const Off : Int] write_c_row_at(
+  ws : @repr.WriteSlice,
+  row : R,
+) -> Unit raise @repr.ReprError where All[R, @repr.Fixed] {
+  #inline match R {
+    #() => ()
+    #(K : V, ..Rest) => {
+      let (v, rest) = @tuple.split_head(row)
+      ws.fixed(@tuple.const_int[AlignUp[Off, ScalarAlign[V]]](), v)
+      write_c_row_at[Rest, AlignUp[Off, ScalarAlign[V]] + ScalarSize[V]](
+        ws,
+        rest,
+      )
+    }
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[R : NamedTuple, const Off : Int] read_c_row_at(
+  rs : @repr.ReadSlice,
+) -> R raise @repr.ReprError where All[R, @repr.Fixed] {
+  #inline match R {
+    #() => #()
+    #(K : V, ..Rest) => {
+      let v : V = rs.fixed(@tuple.const_int[AlignUp[Off, ScalarAlign[V]]]())
+      let rest : Rest = read_c_row_at[Rest, AlignUp[Off, ScalarAlign[V]] + ScalarSize[V]](
+        rs,
+      )
+      @tuple.cons_named[K](v, rest)
+    }
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[R : NamedTuple, const Off : Int] write_packed_row_at(
+  ws : @repr.WriteSlice,
+  row : R,
+) -> Unit raise @repr.ReprError where All[R, @repr.Fixed] {
+  #inline match R {
+    #() => ()
+    #(K : V, ..Rest) => {
+      let (v, rest) = @tuple.split_head(row)
+      ws.fixed(@tuple.const_int[Off](), v)
+      write_packed_row_at[Rest, Off + ScalarSize[V]](ws, rest)
+    }
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[R : NamedTuple, const Off : Int] read_packed_row_at(
+  rs : @repr.ReadSlice,
+) -> R raise @repr.ReprError where All[R, @repr.Fixed] {
+  #inline match R {
+    #() => #()
+    #(K : V, ..Rest) => {
+      let v : V = rs.fixed(@tuple.const_int[Off]())
+      let rest : Rest = read_packed_row_at[Rest, Off + ScalarSize[V]](rs)
+      @tuple.cons_named[K](v, rest)
+    }
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[P : Tuple, const Off : Int] write_c_tuple_at(
+  ws : @repr.WriteSlice,
+  tup : P,
+) -> Unit raise @repr.ReprError where All[P, @repr.Fixed] {
+  #inline match P {
+    () => ()
+    (H, ..Tail) => {
+      let (h, tail) = @tuple.split_head(tup)
+      ws.fixed(@tuple.const_int[AlignUp[Off, ScalarAlign[H]]](), h)
+      write_c_tuple_at[Tail, AlignUp[Off, ScalarAlign[H]] + ScalarSize[H]](
+        ws,
+        tail,
+      )
+    }
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[P : Tuple, const Off : Int] read_c_tuple_at(
+  rs : @repr.ReadSlice,
+) -> P raise @repr.ReprError where All[P, @repr.Fixed] {
+  #inline match P {
+    () => ()
+    (H, ..Tail) => {
+      let h : H = rs.fixed(@tuple.const_int[AlignUp[Off, ScalarAlign[H]]]())
+      let tail : Tail = read_c_tuple_at[Tail, AlignUp[Off, ScalarAlign[H]] + ScalarSize[H]](
+        rs,
+      )
+      @tuple.cons_head(h, tail)
+    }
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[P : Tuple, const Off : Int] write_packed_tuple_at(
+  ws : @repr.WriteSlice,
+  tup : P,
+) -> Unit raise @repr.ReprError where All[P, @repr.Fixed] {
+  #inline match P {
+    () => ()
+    (H, ..Tail) => {
+      let (h, tail) = @tuple.split_head(tup)
+      ws.fixed(@tuple.const_int[Off](), h)
+      write_packed_tuple_at[Tail, Off + ScalarSize[H]](ws, tail)
+    }
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[P : Tuple, const Off : Int] read_packed_tuple_at(
+  rs : @repr.ReadSlice,
+) -> P raise @repr.ReprError where All[P, @repr.Fixed] {
+  #inline match P {
+    () => ()
+    (H, ..Tail) => {
+      let h : H = rs.fixed(@tuple.const_int[Off]())
+      let tail : Tail = read_packed_tuple_at[Tail, Off + ScalarSize[H]](rs)
+      @tuple.cons_head(h, tail)
+    }
+  }
+}
+
+///|
+/// Encodes a `NamedTuple` row into C-ABI bytes using compile-time constant
+/// offsets and deterministic zero-filled padding.
+#graft.monomorph
+pub fn[R : NamedTuple] encode_c_row(
+  row : R,
+) -> Bytes raise @repr.ReprError where All[R, @repr.Fixed] {
+  let buf = FixedArray::make(@tuple.const_int[StaticSize[R]](), b'\x00')
+  let ws = @repr.WriteSlice::from_array(buf)
+  write_c_row_at[R, 0](ws, row)
+  buf.unsafe_reinterpret_as_bytes()
+}
+
+///|
+/// Decodes a `NamedTuple` row from C-ABI bytes using compile-time constant
+/// field offsets, rejecting length mismatches with `@repr.LengthMismatch`.
+#graft.monomorph
+pub fn[R : NamedTuple] decode_c_row(
+  bytes : Bytes,
+) -> R raise @repr.ReprError where All[R, @repr.Fixed] {
+  let expected = @tuple.const_int[StaticSize[R]]()
+  if bytes.length() != expected {
+    raise @repr.LengthMismatch(expected~, actual=bytes.length())
+  }
+  read_c_row_at[R, 0](@repr.ReadSlice::from_bytes(bytes))
+}
+
+///|
+/// Encodes an accessible `pub(all) struct` `T` (record or tuple struct) into
+/// C-ABI bytes with compile-time offsets and deterministic zero-filled padding.
+#graft.monomorph
+pub fn[T] encode_c_struct(
+  value : T,
+) -> Bytes raise @repr.ReprError where All[FromStruct[T], @repr.Fixed] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => encode_c_row[R](@tuple.from_struct(value))
+    P : Tuple => {
+      let buf = FixedArray::make(@tuple.const_int[StaticSize[P]](), b'\x00')
+      let ws = @repr.WriteSlice::from_array(buf)
+      write_c_tuple_at[P, 0](ws, @tuple.from_struct(value))
+      buf.unsafe_reinterpret_as_bytes()
+    }
+    _ =>
+      @graft.compile_error!(
+        "encode_c_struct requires an accessible struct whose FromStruct[T] is a NamedTuple or Tuple",
+      )
+  }
+}
+
+///|
+/// Decodes an accessible `pub(all) struct` `T` (record or tuple struct) from
+/// C-ABI bytes, rejecting length mismatches with `@repr.LengthMismatch`.
+#graft.monomorph
+pub fn[T] decode_c_struct(
+  bytes : Bytes,
+) -> T raise @repr.ReprError where All[FromStruct[T], @repr.Fixed] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => @tuple.to_struct[T](decode_c_row[R](bytes))
+    P : Tuple => {
+      let expected = @tuple.const_int[StaticSize[P]]()
+      if bytes.length() != expected {
+        raise @repr.LengthMismatch(expected~, actual=bytes.length())
+      }
+      @tuple.to_struct[T](
+        read_c_tuple_at[P, 0](@repr.ReadSlice::from_bytes(bytes)),
+      )
+    }
+    _ =>
+      @graft.compile_error!(
+        "decode_c_struct requires an accessible struct whose FromStruct[T] is a NamedTuple or Tuple",
+      )
+  }
+}
+
+///|
+/// Encodes a `NamedTuple` row into packed (align=1, zero-padding) bytes using
+/// compile-time constant offsets.
+#graft.monomorph
+pub fn[R : NamedTuple] encode_packed_row(
+  row : R,
+) -> Bytes raise @repr.ReprError where All[R, @repr.Fixed] {
+  let buf = FixedArray::make(@tuple.const_int[StaticPackedSize[R]](), b'\x00')
+  let ws = @repr.WriteSlice::from_array(buf)
+  write_packed_row_at[R, 0](ws, row)
+  buf.unsafe_reinterpret_as_bytes()
+}
+
+///|
+/// Decodes a `NamedTuple` row from packed bytes, rejecting length mismatches
+/// with `@repr.LengthMismatch`.
+#graft.monomorph
+pub fn[R : NamedTuple] decode_packed_row(
+  bytes : Bytes,
+) -> R raise @repr.ReprError where All[R, @repr.Fixed] {
+  let expected = @tuple.const_int[StaticPackedSize[R]]()
+  if bytes.length() != expected {
+    raise @repr.LengthMismatch(expected~, actual=bytes.length())
+  }
+  read_packed_row_at[R, 0](@repr.ReadSlice::from_bytes(bytes))
+}
+
+///|
+/// Encodes an accessible `pub(all) struct` `T` (record or tuple struct) into
+/// packed bytes using compile-time constant offsets.
+#graft.monomorph
+pub fn[T] encode_packed_struct(
+  value : T,
+) -> Bytes raise @repr.ReprError where All[FromStruct[T], @repr.Fixed] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => encode_packed_row[R](@tuple.from_struct(value))
+    P : Tuple => {
+      let buf = FixedArray::make(
+        @tuple.const_int[StaticPackedSize[P]](),
+        b'\x00',
+      )
+      let ws = @repr.WriteSlice::from_array(buf)
+      write_packed_tuple_at[P, 0](ws, @tuple.from_struct(value))
+      buf.unsafe_reinterpret_as_bytes()
+    }
+    _ =>
+      @graft.compile_error!(
+        "encode_packed_struct requires an accessible struct whose FromStruct[T] is a NamedTuple or Tuple",
+      )
+  }
+}
+
+///|
+/// Decodes an accessible `pub(all) struct` `T` (record or tuple struct) from
+/// packed bytes, rejecting length mismatches with `@repr.LengthMismatch`.
+#graft.monomorph
+pub fn[T] decode_packed_struct(
+  bytes : Bytes,
+) -> T raise @repr.ReprError where All[FromStruct[T], @repr.Fixed] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => @tuple.to_struct[T](decode_packed_row[R](bytes))
+    P : Tuple => {
+      let expected = @tuple.const_int[StaticPackedSize[P]]()
+      if bytes.length() != expected {
+        raise @repr.LengthMismatch(expected~, actual=bytes.length())
+      }
+      @tuple.to_struct[T](
+        read_packed_tuple_at[P, 0](@repr.ReadSlice::from_bytes(bytes)),
+      )
+    }
+    _ =>
+      @graft.compile_error!(
+        "decode_packed_struct requires an accessible struct whose FromStruct[T] is a NamedTuple or Tuple",
+      )
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[R : NamedTuple, K : Label] read_field_at_key(
+  rs : @repr.ReadSlice,
+  off : Int32,
+) -> @tuple.FieldType[R, K] raise @repr.ReprError where All[R, @repr.Fixed] {
+  #inline match R {
+    #() => @graft.compile_error!("read_field: field not found in row")
+    #(K2 : V, ..Rest) =>
+      #inline match LabelEq[K, K2] {
+        true => {
+          let out : V = rs.fixed(off)
+          out
+        }
+        false => read_field_at_key[Rest, K](rs, off)
+      }
+  }
+}
+
+///|
+/// O(1) random-access decode of named field `K` from a C-ABI encoded row
+/// buffer using its compile-time `FieldOffset[R, K]`, without decoding other
+/// fields.
+#graft.monomorph
+pub fn[R : NamedTuple, K : Label] read_field(
+  bytes : Bytes,
+) -> @tuple.FieldType[R, K] raise @repr.ReprError where All[R, @repr.Fixed] {
+  let expected = @tuple.const_int[StaticSize[R]]()
+  if bytes.length() < expected {
+    raise @repr.OutOfBounds(offset=0, need=expected, available=bytes.length())
+  }
+  let off = @tuple.const_int[FieldOffset[R, K]]()
+  read_field_at_key[R, K](@repr.ReadSlice::from_bytes(bytes), off)
+}
+
+///|
+/// O(1) random-access decode of named field `K` from a C-ABI encoded buffer of
+/// accessible record struct `T`.
+#graft.monomorph
+pub fn[T, K : Label] read_struct_field(
+  bytes : Bytes,
+) -> @tuple.FieldType[FromStruct[T], K] raise @repr.ReprError where All[FromStruct[T], @repr.Fixed] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => read_field[R, K](bytes)
+    _ =>
+      @graft.compile_error!(
+        "read_struct_field requires an accessible record struct",
+      )
+  }
+}
+
+///|
+/// Writes every field of a `NamedTuple` row into `w` in declaration order using
+/// `@repr.Wire`.
+#graft.monomorph
+pub fn[R : NamedTuple] write_wire_row(
+  w : @repr.StreamWriter,
+  row : R,
+) -> Unit raise @repr.ReprError where All[R, @repr.Wire] {
+  #inline match R {
+    #() => ()
+    #(K : V, ..Rest) => {
+      let (v, rest) = @tuple.split_head(row)
+      @repr.write_wire(w, v)
+      write_wire_row[Rest](w, rest)
+    }
+  }
+}
+
+///|
+/// Reads every field of a `NamedTuple` row from `r` in declaration order using
+/// `@repr.Wire`.
+#graft.monomorph
+pub fn[R : NamedTuple] read_wire_row(
+  r : @repr.StreamReader,
+) -> R raise @repr.ReprError where All[R, @repr.Wire] {
+  #inline match R {
+    #() => #()
+    #(K : V, ..Rest) => {
+      let v : V = @repr.read_wire(r)
+      let rest : Rest = read_wire_row[Rest](r)
+      @tuple.cons_named[K](v, rest)
+    }
+  }
+}
+
+///|
+/// Encodes a `NamedTuple` row into canonical `Wire` bytes under explicit depth
+/// and byte budgets.
+#graft.monomorph
+pub fn[R : NamedTuple] encode_wire_row(
+  row : R,
+  max_depth~ : Int32 = @repr.DEFAULT_MAX_DEPTH,
+  max_bytes~ : Int32 = @repr.DEFAULT_MAX_BYTES,
+) -> Bytes raise @repr.ReprError where All[R, @repr.Wire] {
+  let w = @repr.StreamWriter::new(max_depth~, max_bytes~)
+  write_wire_row[R](w, row)
+  w.to_bytes()
+}
+
+///|
+/// Decodes a `NamedTuple` row from canonical `Wire` bytes under `limits`,
+/// rejecting any trailing unread bytes with `@repr.TrailingBytes`.
+#graft.monomorph
+pub fn[R : NamedTuple] decode_wire_row(
+  bytes : Bytes,
+  limits~ : @repr.DecodeLimits = @repr.DecodeLimits::default(),
+) -> R raise @repr.ReprError where All[R, @repr.Wire] {
+  let r = @repr.StreamReader::from_bytes(bytes, limits~)
+  let out = read_wire_row[R](r)
+  if r.remaining() != 0 {
+    raise @repr.TrailingBytes(r.remaining())
+  }
+  out
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[P : Tuple] write_wire_tuple(
+  w : @repr.StreamWriter,
+  tup : P,
+) -> Unit raise @repr.ReprError where All[P, @repr.Wire] {
+  #inline match P {
+    () => ()
+    (H, ..Tail) => {
+      let (h, tail) = @tuple.split_head(tup)
+      @repr.write_wire(w, h)
+      write_wire_tuple[Tail](w, tail)
+    }
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[P : Tuple] read_wire_tuple(
+  r : @repr.StreamReader,
+) -> P raise @repr.ReprError where All[P, @repr.Wire] {
+  #inline match P {
+    () => ()
+    (H, ..Tail) => {
+      let h : H = @repr.read_wire(r)
+      let tail : Tail = read_wire_tuple[Tail](r)
+      @tuple.cons_head(h, tail)
+    }
+  }
+}
+
+///|
+/// Structural `Wire` encoder for any accessible `pub(all) struct` `T` (record
+/// or tuple struct) whose fields satisfy `@repr.Wire`.
+#graft.monomorph
+pub fn[T] write_wire_struct(
+  w : @repr.StreamWriter,
+  value : T,
+) -> Unit raise @repr.ReprError where All[FromStruct[T], @repr.Wire] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => write_wire_row[R](w, @tuple.from_struct(value))
+    P : Tuple => write_wire_tuple[P](w, @tuple.from_struct(value))
+    _ =>
+      @graft.compile_error!(
+        "write_wire_struct requires an accessible struct whose FromStruct[T] is a NamedTuple or Tuple",
+      )
+  }
+}
+
+///|
+/// Structural `Wire` decoder for any accessible `pub(all) struct` `T` (record
+/// or tuple struct) whose fields satisfy `@repr.Wire`.
+#graft.monomorph
+pub fn[T] read_wire_struct(
+  r : @repr.StreamReader,
+) -> T raise @repr.ReprError where All[FromStruct[T], @repr.Wire] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => @tuple.to_struct[T](read_wire_row[R](r))
+    P : Tuple => @tuple.to_struct[T](read_wire_tuple[P](r))
+    _ =>
+      @graft.compile_error!(
+        "read_wire_struct requires an accessible struct whose FromStruct[T] is a NamedTuple or Tuple",
+      )
+  }
+}
+
+///|
+/// Encodes any accessible `pub(all) struct` `T` into `Wire` bytes.
+#graft.monomorph
+pub fn[T] encode_wire_struct(
+  value : T,
+  max_depth~ : Int32 = @repr.DEFAULT_MAX_DEPTH,
+  max_bytes~ : Int32 = @repr.DEFAULT_MAX_BYTES,
+) -> Bytes raise @repr.ReprError where All[FromStruct[T], @repr.Wire] {
+  let w = @repr.StreamWriter::new(max_depth~, max_bytes~)
+  write_wire_struct[T](w, value)
+  w.to_bytes()
+}
+
+///|
+/// Decodes any accessible `pub(all) struct` `T` from `Wire` bytes under
+/// `limits`, rejecting trailing unread bytes with `@repr.TrailingBytes`.
+#graft.monomorph
+pub fn[T] decode_wire_struct(
+  bytes : Bytes,
+  limits~ : @repr.DecodeLimits = @repr.DecodeLimits::default(),
+) -> T raise @repr.ReprError where All[FromStruct[T], @repr.Wire] {
+  let r = @repr.StreamReader::from_bytes(bytes, limits~)
+  let out = read_wire_struct[T](r)
+  if r.remaining() != 0 {
+    raise @repr.TrailingBytes(r.remaining())
+  }
+  out
+}

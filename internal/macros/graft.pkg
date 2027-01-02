@@ -1,0 +1,8 @@
+macro = true
+uses {
+  "graft-lang/std/elab",
+}
+
+uses {
+  "graft-lang/std/elab",
+} for "test"

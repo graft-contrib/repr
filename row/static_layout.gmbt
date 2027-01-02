@@ -1,0 +1,318 @@
+///|
+/// Compile-time byte size for a fixed binary scalar or fixed-bytes wrapper.
+pub type ScalarSize[V] = match V {
+  Byte => 1
+  Bool => 1
+  Int16 => 2
+  UInt16 => 2
+  Int32 => 4
+  UInt32 => 4
+  Char => 4
+  Float => 4
+  Int64 => 8
+  UInt64 => 8
+  Double => 8
+  @repr.Bytes4 => 4
+  @repr.Bytes8 => 8
+  @repr.Bytes16 => 16
+  @repr.Bytes32 => 32
+  @repr.Bytes64 => 64
+  @repr.Le[T] => ScalarSize[T]
+  @repr.Be[T] => ScalarSize[T]
+  @repr.Transparent[T] => ScalarSize[T]
+  Other => CompileError["unsupported static fixed scalar type ", Other]
+}
+
+///|
+/// Compile-time natural C-ABI alignment for a fixed binary scalar or wrapper.
+pub type ScalarAlign[V] = match V {
+  Byte => 1
+  Bool => 1
+  Int16 => 2
+  UInt16 => 2
+  Int32 => 4
+  UInt32 => 4
+  Char => 4
+  Float => 4
+  Int64 => 8
+  UInt64 => 8
+  Double => 8
+  @repr.Bytes4 => 1
+  @repr.Bytes8 => 1
+  @repr.Bytes16 => 1
+  @repr.Bytes32 => 1
+  @repr.Bytes64 => 1
+  @repr.Le[T] => ScalarAlign[T]
+  @repr.Be[T] => ScalarAlign[T]
+  @repr.Transparent[T] => ScalarAlign[T]
+  Other => CompileError["unsupported static fixed scalar type ", Other]
+}
+
+///|
+/// Compile-time power-of-two predicate for hardware and ABI alignments (1..4096).
+pub type IsPow2[const A : Int] = match A {
+  1 => true
+  2 => true
+  4 => true
+  8 => true
+  16 => true
+  32 => true
+  64 => true
+  128 => true
+  256 => true
+  512 => true
+  1024 => true
+  2048 => true
+  4096 => true
+  _ => false
+}
+
+///|
+/// Rounds `Off` up to the next multiple of `Align` at compile time.
+pub type AlignUp[const Off : Int, const Align : Int] = match Align {
+  1 => Off
+  2 => (Off + 1) / 2 * 2
+  4 => (Off + 3) / 4 * 4
+  8 => (Off + 7) / 8 * 8
+  16 => (Off + 15) / 16 * 16
+  32 => (Off + 31) / 32 * 32
+  64 => (Off + 63) / 64 * 64
+  _ => match Align <= 0 {
+    true => CompileError["AlignUp requires positive alignment, got ", Align]
+    false => (Off + Align - 1) / Align * Align
+  }
+}
+
+///|
+/// Compile-time maximum of two integer constants (strict in both operands).
+pub type MaxConst[const A : Int, const B : Int] = match A {
+  X => match B {
+    Y => match X >= Y {
+      true => X
+      false => Y
+    }
+  }
+}
+
+///|
+#doc(hidden)
+pub type StaticAlignRow[R : NamedTuple] = match R {
+  #() => 1
+  #(K : V, ..Rest) => MaxConst[ScalarAlign[V], StaticAlignRow[Rest]]
+}
+
+///|
+#doc(hidden)
+pub type StaticAlignTuple[P : Tuple] = match P {
+  () => 1
+  (H, ..Tail) => MaxConst[ScalarAlign[H], StaticAlignTuple[Tail]]
+}
+
+///|
+/// Compile-time C-ABI natural alignment of a `NamedTuple`, `Tuple`, or
+/// accessible `pub(all) struct` (`FromStruct[T]`).
+pub type StaticAlign[T] = match T {
+  R : NamedTuple => StaticAlignRow[R]
+  P : Tuple => StaticAlignTuple[P]
+  S => match FromStruct[S] {
+    R : NamedTuple => StaticAlignRow[R]
+    P : Tuple => StaticAlignTuple[P]
+    _ => CompileError["StaticAlign requires a NamedTuple, Tuple, or accessible struct, got ", S]
+  }
+}
+
+///|
+#doc(hidden)
+pub type StaticCSizeRowAcc[Cur : NamedTuple, const Off : Int, const MaxA : Int] = match Cur {
+  #() => AlignUp[Off, MaxA]
+  #(K : V, ..Rest) => match AlignUp[Off, ScalarAlign[V]] + ScalarSize[V] {
+    NextOff => match MaxConst[MaxA, ScalarAlign[V]] {
+      NextMaxA => StaticCSizeRowAcc[Rest, NextOff, NextMaxA]
+    }
+  }
+}
+
+///|
+#doc(hidden)
+pub type StaticCSizeTupleAcc[Cur : Tuple, const Off : Int, const MaxA : Int] = match Cur {
+  () => AlignUp[Off, MaxA]
+  (H, ..Tail) => match AlignUp[Off, ScalarAlign[H]] + ScalarSize[H] {
+    NextOff => match MaxConst[MaxA, ScalarAlign[H]] {
+      NextMaxA => StaticCSizeTupleAcc[Tail, NextOff, NextMaxA]
+    }
+  }
+}
+
+///|
+/// Compile-time C-ABI total byte size (including interior and tail padding) of
+/// a `NamedTuple`, `Tuple`, or accessible `pub(all) struct`.
+pub type StaticSize[T] = match T {
+  R : NamedTuple => StaticCSizeRowAcc[R, 0, 1]
+  P : Tuple => StaticCSizeTupleAcc[P, 0, 1]
+  S => match FromStruct[S] {
+    R : NamedTuple => StaticCSizeRowAcc[R, 0, 1]
+    P : Tuple => StaticCSizeTupleAcc[P, 0, 1]
+    _ => CompileError["StaticSize requires a NamedTuple, Tuple, or accessible struct, got ", S]
+  }
+}
+
+///|
+#doc(hidden)
+pub type StaticPackedRowAcc[Cur : NamedTuple, const Off : Int] = match Cur {
+  #() => Off
+  #(K : V, ..Rest) => StaticPackedRowAcc[Rest, Off + ScalarSize[V]]
+}
+
+///|
+#doc(hidden)
+pub type StaticPackedTupleAcc[Cur : Tuple, const Off : Int] = match Cur {
+  () => Off
+  (H, ..Tail) => StaticPackedTupleAcc[Tail, Off + ScalarSize[H]]
+}
+
+///|
+/// Compile-time packed (align=1, zero-padding) byte size of a `NamedTuple`,
+/// `Tuple`, or accessible `pub(all) struct`.
+pub type StaticPackedSize[T] = match T {
+  R : NamedTuple => StaticPackedRowAcc[R, 0]
+  P : Tuple => StaticPackedTupleAcc[P, 0]
+  S => match FromStruct[S] {
+    R : NamedTuple => StaticPackedRowAcc[R, 0]
+    P : Tuple => StaticPackedTupleAcc[P, 0]
+    _ => CompileError["StaticPackedSize requires a NamedTuple, Tuple, or accessible struct, got ", S]
+  }
+}
+
+///|
+#doc(hidden)
+pub type FieldOffsetAcc[OrigR : NamedTuple, CurR : NamedTuple, K : Label, const Off : Int] = match CurR {
+  #() => CompileError["field ", K, " not found in ", OrigR]
+  #(K2 : V, ..Rest) => match LabelEq[K, K2] {
+    true => AlignUp[Off, ScalarAlign[V]]
+    false => match AlignUp[Off, ScalarAlign[V]] + ScalarSize[V] {
+      NextOff => FieldOffsetAcc[OrigR, Rest, K, NextOff]
+    }
+  }
+}
+
+///|
+/// Compile-time C-ABI byte offset of field `K` in `NamedTuple` row `R`.
+pub type FieldOffset[R : NamedTuple, K : Label] = FieldOffsetAcc[R, R, K, 0]
+
+///|
+/// Compile-time C-ABI byte offset of field `K` in accessible `pub(all) struct` `T`.
+pub type StructFieldOffset[T, K : Label] = match FromStruct[T] {
+  R : NamedTuple => FieldOffset[R, K]
+  _ => CompileError["StructFieldOffset requires an accessible record struct, got ", T]
+}
+
+///|
+#doc(hidden)
+pub type PackedFieldOffsetAcc[OrigR : NamedTuple, CurR : NamedTuple, K : Label, const Off : Int] = match CurR {
+  #() => CompileError["field ", K, " not found in ", OrigR]
+  #(K2 : V, ..Rest) => match LabelEq[K, K2] {
+    true => Off
+    false => PackedFieldOffsetAcc[OrigR, Rest, K, Off + ScalarSize[V]]
+  }
+}
+
+///|
+/// Compile-time packed byte offset of field `K` in `NamedTuple` row `R`.
+pub type PackedFieldOffset[R : NamedTuple, K : Label] = PackedFieldOffsetAcc[R, R, K, 0]
+
+///|
+/// Compile-time packed byte offset of field `K` in accessible `pub(all) struct` `T`.
+pub type PackedStructFieldOffset[T, K : Label] = match FromStruct[T] {
+  R : NamedTuple => PackedFieldOffset[R, K]
+  _ => CompileError["PackedStructFieldOffset requires an accessible record struct, got ", T]
+}
+
+///|
+/// Compile-time size verification: evaluates to `Expected` iff
+/// `StaticSize[T] == Expected`, otherwise fails with `CompileError`.
+pub type CheckSize[T, const Expected : Int] = match StaticSize[T] == Expected {
+  true => Expected
+  false => CompileError["CheckSize mismatch for ", T, ": expected ", Expected, " bytes, actual ", StaticSize[T]]
+}
+
+///|
+/// Compile-time alignment verification: requires `Align` to be a positive power
+/// of two and `Align >= StaticAlign[T]`, otherwise fails with `CompileError`.
+pub type CheckAligned[T, const Align : Int] = match IsPow2[Align] {
+  false => CompileError["CheckAligned requires a positive power-of-two alignment, got ", Align]
+  true => match Align >= StaticAlign[T] {
+    true => Align
+    false => CompileError["CheckAligned mismatch for ", T, ": requested alignment ", Align, " is smaller than natural alignment ", StaticAlign[T]]
+  }
+}
+
+///|
+/// Returns the compile-time C-ABI byte size of `T` as an inlined `Int32` literal.
+#graft.monomorph
+pub fn[T] size() -> Int32 {
+  @tuple.const_int[StaticSize[T]]()
+}
+
+///|
+/// Returns the compile-time packed byte size of `T` as an inlined `Int32` literal.
+#graft.monomorph
+pub fn[T] packed_size() -> Int32 {
+  @tuple.const_int[StaticPackedSize[T]]()
+}
+
+///|
+/// Returns the compile-time natural C-ABI alignment of `T` as an inlined `Int32` literal.
+#graft.monomorph
+pub fn[T] align() -> Int32 {
+  @tuple.const_int[StaticAlign[T]]()
+}
+
+///|
+/// Returns the compile-time C-ABI byte offset of field `K` in row `R`.
+#graft.monomorph
+pub fn[R : NamedTuple, K : Label] field_offset() -> Int32 {
+  @tuple.const_int[FieldOffset[R, K]]()
+}
+
+///|
+/// Returns the compile-time C-ABI byte offset of field `K` in record struct `T`.
+#graft.monomorph
+pub fn[T, K : Label] struct_field_offset() -> Int32 {
+  @tuple.const_int[StructFieldOffset[T, K]]()
+}
+
+///|
+/// Returns the compile-time packed byte offset of field `K` in row `R`.
+#graft.monomorph
+pub fn[R : NamedTuple, K : Label] packed_field_offset() -> Int32 {
+  @tuple.const_int[PackedFieldOffset[R, K]]()
+}
+
+///|
+/// Returns the compile-time packed byte offset of field `K` in record struct `T`.
+#graft.monomorph
+pub fn[T, K : Label] packed_struct_field_offset() -> Int32 {
+  @tuple.const_int[PackedStructFieldOffset[T, K]]()
+}
+
+///|
+/// Asserts at compile time that `T` has C-ABI byte size `Expected`.
+#graft.monomorph
+pub fn[T, const Expected : Int] check_size() -> Unit {
+  ignore(@tuple.const_int[CheckSize[T, Expected]]())
+}
+
+///|
+/// Asserts at compile time that `Align` is a power of two `>= StaticAlign[T]`.
+#graft.monomorph
+pub fn[T, const Align : Int] check_align() -> Unit {
+  ignore(@tuple.const_int[CheckAligned[T, Align]]())
+}
+
+///|
+/// Returns the compile-time aligned stride (`AlignUp[StaticSize[T], Align]`)
+/// after verifying `Align` is a valid power of two `>= StaticAlign[T]`.
+#graft.monomorph
+pub fn[T, const Align : Int] aligned_stride() -> Int32 {
+  @tuple.const_int[AlignUp[StaticSize[T], CheckAligned[T, Align]]]()
+}

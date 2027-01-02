@@ -1,0 +1,1171 @@
+///|
+fn parse_non_empty_entries(raw : String) -> Array[String] {
+  let out : Array[String] = []
+  for part in raw.split(";") {
+    let entry = part.to_owned().trim().to_owned()
+    if !entry.is_empty() {
+      out.push(entry)
+    }
+  }
+  out
+}
+
+///|
+fn require_const_expr(site : @elab.DeclSite, label : String) -> (
+  String,
+  String,
+  @elab.Span,
+) raise @elab.ElabFail {
+  match site {
+    ConstExpr(const_name~, raw_body~, span~, ..) => (const_name, raw_body, span)
+    Attr(span~, ..) | ConstTag(span~, ..) | ItemMacro(span~, ..) =>
+      raise @elab.ElabFail::error(
+        "\{label} must be invoked as `const _ = \{label} { ... }`",
+        span~,
+      )
+  }
+}
+
+///|
+fn parse_tuple_range(raw : String) -> Result[(Int, Int), String] {
+  let trimmed = raw.trim().to_owned()
+  guard trimmed.find("..=") is Some(idx) else {
+    return Err(
+      "@repr_gen.tuple_wire! expected inclusive range `<min>..=<max>` (got '\{trimmed}')",
+    )
+  }
+  let lo_s = trimmed.clamped_view(start=0, end=idx).to_owned().trim().to_owned()
+  let hi_s = trimmed.clamped_view(
+    start=idx + 3,
+    end=trimmed.length(),
+  ).to_owned().trim().to_owned()
+  guard @elab.parse_positive_int(lo_s) is Some(lo) else {
+    return Err("@repr_gen.tuple_wire! invalid start arity '\{lo_s}'")
+  }
+  guard @elab.parse_positive_int(hi_s) is Some(hi) else {
+    return Err("@repr_gen.tuple_wire! invalid end arity '\{hi_s}'")
+  }
+  if lo < 2 || hi < lo || hi > 16 {
+    return Err(
+      "@repr_gen.tuple_wire! arity range \{lo}..=\{hi} must satisfy 2 <= min <= max <= 16",
+    )
+  }
+  Ok((lo, hi))
+}
+
+///|
+fn is_pow2(n : Int) -> Bool {
+  n > 0 && (n & (n - 1)) == 0
+}
+
+///|
+fn type_param_name(index : Int) -> String {
+  match index {
+    0 => "A"
+    1 => "B"
+    2 => "C"
+    3 => "D"
+    4 => "E"
+    5 => "F"
+    6 => "G"
+    7 => "H"
+    8 => "I"
+    9 => "J"
+    10 => "K"
+    11 => "L"
+    12 => "M"
+    13 => "N"
+    14 => "O"
+    _ => "P"
+  }
+}
+
+///|
+fn binding_name(index : Int) -> String {
+  match index {
+    0 => "a"
+    1 => "b"
+    2 => "c"
+    3 => "d"
+    4 => "e"
+    5 => "f"
+    6 => "g"
+    7 => "h"
+    8 => "i"
+    9 => "j"
+    10 => "k"
+    11 => "l"
+    12 => "m"
+    13 => "n"
+    14 => "o"
+    _ => "p"
+  }
+}
+
+///|
+priv enum ReadConv {
+  Method(String)
+  FnCall(String)
+  TypeFnCall(String, String)
+}
+
+///|
+priv enum WriteConv {
+  Method(String)
+  ToIntReinterpretUInt
+}
+
+///|
+fn read_conv_quote(conv : ReadConv, inner : @elab.Quote) -> @elab.Quote {
+  match conv {
+    Method(m) => {
+      let m_id = @elab.Ident::raw(m)
+      @graft.quote! { $inner.$m_id() }
+    }
+    FnCall(f) => {
+      let f_id = @elab.Ident::raw(f)
+      @graft.quote! { $f_id($inner) }
+    }
+    TypeFnCall(ty_name, f) => {
+      let ty_id = @elab.Ident::raw(ty_name)
+      let f_id = @elab.Ident::raw(f)
+      @graft.quote! { $ty_id::$f_id($inner) }
+    }
+  }
+}
+
+///|
+fn write_conv_quote(conv : WriteConv) -> @elab.Quote {
+  match conv {
+    Method(m) => {
+      let m_id = @elab.Ident::raw(m)
+      @graft.quote! { v.$m_id() }
+    }
+    ToIntReinterpretUInt => @graft.quote! { v.to_int().reinterpret_as_uint() }
+  }
+}
+
+///|
+/// Generates primitive `pub let layout_<name> : Layout = { size: <sz>, align: <al>, }`
+/// constants from a semicolon-separated table (`u8: 1, 1; i16: 2, 2; ...`).
+#graft.decl_elab("scalar_layouts")
+pub fn macro_scalar_layouts(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (_, raw_body, span) = require_const_expr(
+    site,
+    "@repr_gen.scalar_layouts!",
+  )
+  let entries = parse_non_empty_entries(raw_body)
+  if entries.is_empty() {
+    raise @elab.ElabFail::error(
+      "@repr_gen.scalar_layouts! requires at least one `name: size, align;` entry",
+      span~,
+    )
+  }
+  let items : Array[@elab.Quote] = []
+  for entry in entries {
+    guard entry.find(":") is Some(colon_idx) else {
+      raise @elab.ElabFail::error(
+        "@repr_gen.scalar_layouts! missing ':' in entry '\{entry}'",
+        span~,
+      )
+    }
+    let name = entry.clamped_view(
+      start=0,
+      end=colon_idx,
+    ).to_owned().trim().to_owned()
+    let rhs = entry.clamped_view(
+      start=colon_idx + 1,
+      end=entry.length(),
+    ).to_owned()
+    let args = @elab.split_csv_args(rhs)
+    if name.is_empty() || args.length() != 2 {
+      raise @elab.ElabFail::error(
+        "@repr_gen.scalar_layouts! entry '\{entry}' must have format `name: size, align`",
+        span~,
+      )
+    }
+    guard @elab.parse_positive_int(args[0]) is Some(size) else {
+      raise @elab.ElabFail::error(
+        "@repr_gen.scalar_layouts! invalid size '\{args[0]}' for '\{name}'",
+        span~,
+      )
+    }
+    guard @elab.parse_positive_int(args[1]) is Some(align) &&
+      is_pow2(align) else {
+      raise @elab.ElabFail::error(
+        "@repr_gen.scalar_layouts! align '\{args[1]}' for '\{name}' must be a power of two",
+        span~,
+      )
+    }
+    let layout_id = @elab.Ident::raw("layout_\{name}")
+    items.push(
+      @graft.quote! {
+        pub let $layout_id : Layout = { size: $size, align: $align, }
+      },
+    )
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="scalar_layouts (\{entries.length()} layouts)",
+  )
+}
+
+///|
+/// Generates `#inline` unchecked and bounds-checked little-endian and big-endian
+/// scalar read/write methods on `ReadSlice` and `WriteSlice`.
+#graft.decl_elab("slice_endian_codecs")
+pub fn macro_slice_endian_codecs(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let _ = require_const_expr(site, "@repr_gen.slice_endian_codecs!")
+  let items : Array[@elab.Quote] = []
+  let bases : Array[(String, String, String, Int)] = [
+    ("u16", "UInt16", "uint16", 2),
+    ("u32", "UInt32", "uint32", 4),
+    ("u64", "UInt64", "uint64", 8),
+  ]
+  let endians : Array[String] = ["le", "be"]
+  for base in bases {
+    let (short, ty, prim, _) = base
+    let ty_id = @elab.Ident::raw(ty)
+    for end in endians {
+      let unchk = @elab.Ident::raw("\{short}_\{end}_unchecked")
+      let read_fn = @elab.Ident::raw("unsafe_read_\{prim}_\{end}")
+      let write_fn = @elab.Ident::raw("unsafe_write_\{prim}_\{end}")
+      items.push(
+        @graft.quote! {
+          #inline
+          fn ReadSlice::$unchk(self : ReadSlice, offset : Int32) -> $ty_id {
+            self.data.$read_fn(self.base + offset)
+          }
+        },
+      )
+      items.push(
+        @graft.quote! {
+          #inline
+          fn WriteSlice::$unchk(
+            self : WriteSlice,
+            offset : Int32,
+            v : $ty_id,
+          ) -> Unit {
+            self.data.$write_fn(self.base + offset, v)
+          }
+        },
+      )
+    }
+  }
+  for base in bases {
+    let (short, ty, _, width) = base
+    let ty_id = @elab.Ident::raw(ty)
+    for end in endians {
+      let meth = @elab.Ident::raw("\{short}_\{end}")
+      let unchk = @elab.Ident::raw("\{short}_\{end}_unchecked")
+      items.push(
+        @graft.quote! {
+          #inline
+          pub fn ReadSlice::$meth(
+            self : ReadSlice,
+            offset : Int32,
+          ) -> $ty_id raise ReprError {
+            self.check_pos(offset, $width)
+            self.$unchk(offset)
+          }
+        },
+      )
+      items.push(
+        @graft.quote! {
+          #inline
+          pub fn WriteSlice::$meth(
+            self : WriteSlice,
+            offset : Int32,
+            v : $ty_id,
+          ) -> Unit raise ReprError {
+            self.check_pos(offset, $width)
+            self.$unchk(offset, v)
+          }
+        },
+      )
+    }
+  }
+  let derived : Array[(String, String, String, ReadConv, WriteConv)] = [
+    (
+      "i16",
+      "Int16",
+      "u16",
+      TypeFnCall("Int16", "reinterpret_from_uint16"),
+      Method("reinterpret_as_uint16"),
+    ),
+    (
+      "i32",
+      "Int32",
+      "u32",
+      Method("reinterpret_as_int"),
+      Method("reinterpret_as_uint"),
+    ),
+    (
+      "char",
+      "Char",
+      "u32",
+      FnCall("validate_unicode_scalar"),
+      ToIntReinterpretUInt,
+    ),
+    (
+      "i64",
+      "Int64",
+      "u64",
+      Method("reinterpret_as_int64"),
+      Method("reinterpret_as_uint64"),
+    ),
+    (
+      "f32",
+      "Float",
+      "u32",
+      TypeFnCall("Float", "reinterpret_from_uint"),
+      Method("reinterpret_as_uint"),
+    ),
+    (
+      "f64",
+      "Double",
+      "u64",
+      Method("reinterpret_as_double"),
+      Method("reinterpret_as_uint64"),
+    ),
+  ]
+  for item in derived {
+    let (short, ty, base_short, read_conv, write_conv) = item
+    let ty_id = @elab.Ident::raw(ty)
+    for end in endians {
+      let meth = @elab.Ident::raw("\{short}_\{end}")
+      let base_meth = @elab.Ident::raw("\{base_short}_\{end}")
+      let read_expr = read_conv_quote(
+        read_conv,
+        @graft.quote! { self.$base_meth(offset) },
+      )
+      let write_arg = write_conv_quote(write_conv)
+      items.push(
+        @graft.quote! {
+          #inline
+          pub fn ReadSlice::$meth(
+            self : ReadSlice,
+            offset : Int32,
+          ) -> $ty_id raise ReprError {
+            $read_expr
+          }
+        },
+      )
+      items.push(
+        @graft.quote! {
+          #inline
+          pub fn WriteSlice::$meth(
+            self : WriteSlice,
+            offset : Int32,
+            v : $ty_id,
+          ) -> Unit raise ReprError {
+            self.$base_meth(offset, $write_arg)
+          }
+        },
+      )
+    }
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="slice_endian_codecs (48 methods)",
+  )
+}
+
+///|
+/// Generates `#inline` little-endian and big-endian scalar methods on
+/// `ReadCursor` and `WriteCursor` (including atomic `errdefer` rollback on `char_*`).
+#graft.decl_elab("cursor_endian_codecs")
+pub fn macro_cursor_endian_codecs(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let _ = require_const_expr(site, "@repr_gen.cursor_endian_codecs!")
+  let items : Array[@elab.Quote] = []
+  let bases : Array[(String, String, Int, Int)] = [
+    ("u16", "UInt16", 2, 1),
+    ("u32", "UInt32", 4, 3),
+    ("u64", "UInt64", 8, 7),
+  ]
+  let endians : Array[String] = ["le", "be"]
+  for base in bases {
+    let (short, ty, width, mask) = base
+    let ty_id = @elab.Ident::raw(ty)
+    for end in endians {
+      let meth = @elab.Ident::raw("\{short}_\{end}")
+      let unchk = @elab.Ident::raw("\{short}_\{end}_unchecked")
+      items.push(
+        @graft.quote! {
+          #inline
+          pub fn ReadCursor::$meth(self : ReadCursor) -> $ty_id raise ReprError {
+            let off = self.next_off_pow2($width, $mask)
+            self.slice.$unchk(off)
+          }
+        },
+      )
+      items.push(
+        @graft.quote! {
+          #inline
+          pub fn WriteCursor::$meth(
+            self : WriteCursor,
+            v : $ty_id,
+          ) -> Unit raise ReprError {
+            let off = self.next_off_pow2($width, $mask)
+            self.slice.$unchk(off, v)
+          }
+        },
+      )
+    }
+  }
+  let derived : Array[(String, String, String, ReadConv, WriteConv, Bool)] = [
+    (
+      "i16",
+      "Int16",
+      "u16",
+      TypeFnCall("Int16", "reinterpret_from_uint16"),
+      Method("reinterpret_as_uint16"),
+      false,
+    ),
+    (
+      "i32",
+      "Int32",
+      "u32",
+      Method("reinterpret_as_int"),
+      Method("reinterpret_as_uint"),
+      false,
+    ),
+    (
+      "char",
+      "Char",
+      "u32",
+      FnCall("validate_unicode_scalar"),
+      ToIntReinterpretUInt,
+      true,
+    ),
+    (
+      "i64",
+      "Int64",
+      "u64",
+      Method("reinterpret_as_int64"),
+      Method("reinterpret_as_uint64"),
+      false,
+    ),
+    (
+      "f32",
+      "Float",
+      "u32",
+      TypeFnCall("Float", "reinterpret_from_uint"),
+      Method("reinterpret_as_uint"),
+      false,
+    ),
+    (
+      "f64",
+      "Double",
+      "u64",
+      Method("reinterpret_as_double"),
+      Method("reinterpret_as_uint64"),
+      false,
+    ),
+  ]
+  for item in derived {
+    let (short, ty, base_short, read_conv, write_conv, rollback) = item
+    let ty_id = @elab.Ident::raw(ty)
+    for end in endians {
+      let meth = @elab.Ident::raw("\{short}_\{end}")
+      let base_meth = @elab.Ident::raw("\{base_short}_\{end}")
+      let read_expr = read_conv_quote(
+        read_conv,
+        @graft.quote! { self.$base_meth() },
+      )
+      let write_arg = write_conv_quote(write_conv)
+      let rollback_prelude = if rollback {
+        @graft.quote! {
+          let saved = self.pos
+          errdefer self.restore_pos(saved)
+        }
+      } else {
+        @elab.Quote::empty()
+      }
+      items.push(
+        @graft.quote! {
+          #inline
+          pub fn ReadCursor::$meth(self : ReadCursor) -> $ty_id raise ReprError {
+            $rollback_prelude
+            $read_expr
+          }
+        },
+      )
+      items.push(
+        @graft.quote! {
+          #inline
+          pub fn WriteCursor::$meth(
+            self : WriteCursor,
+            v : $ty_id,
+          ) -> Unit raise ReprError {
+            self.$base_meth($write_arg)
+          }
+        },
+      )
+    }
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="cursor_endian_codecs (36 methods)",
+  )
+}
+
+///|
+/// Generates `#inline` little-endian and big-endian scalar methods on
+/// `StreamWriter` and `StreamReader`.
+#graft.decl_elab("stream_endian_codecs")
+pub fn macro_stream_endian_codecs(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let _ = require_const_expr(site, "@repr_gen.stream_endian_codecs!")
+  let items : Array[@elab.Quote] = []
+  let bases : Array[(String, String, String, Int)] = [
+    ("u16", "UInt16", "uint16", 2),
+    ("u32", "UInt32", "uint32", 4),
+    ("u64", "UInt64", "uint64", 8),
+  ]
+  let endians : Array[String] = ["le", "be"]
+  for base in bases {
+    let (short, ty, prim, width) = base
+    let ty_id = @elab.Ident::raw(ty)
+    for end in endians {
+      let write_meth = @elab.Ident::raw("write_\{short}_\{end}")
+      let read_meth = @elab.Ident::raw("read_\{short}_\{end}")
+      let unsafe_write = @elab.Ident::raw("unsafe_write_\{prim}_\{end}")
+      let unsafe_read = @elab.Ident::raw("unsafe_read_\{prim}_\{end}")
+      items.push(
+        @graft.quote! {
+          #inline
+          pub fn StreamWriter::$write_meth(
+            self : StreamWriter,
+            v : $ty_id,
+          ) -> Unit raise ReprError {
+            let p = self.ensure($width)
+            self.data.$unsafe_write(p, v)
+            self.len = p + $width
+          }
+        },
+      )
+      items.push(
+        @graft.quote! {
+          #inline
+          pub fn StreamReader::$read_meth(
+            self : StreamReader,
+          ) -> $ty_id raise ReprError {
+            let p = self.require_pos($width)
+            self.pos = p + $width
+            self.data.$unsafe_read(p)
+          }
+        },
+      )
+    }
+  }
+  let derived : Array[(String, String, String, ReadConv, WriteConv)] = [
+    (
+      "i16",
+      "Int16",
+      "u16",
+      TypeFnCall("Int16", "reinterpret_from_uint16"),
+      Method("reinterpret_as_uint16"),
+    ),
+    (
+      "i32",
+      "Int32",
+      "u32",
+      Method("reinterpret_as_int"),
+      Method("reinterpret_as_uint"),
+    ),
+    (
+      "i64",
+      "Int64",
+      "u64",
+      Method("reinterpret_as_int64"),
+      Method("reinterpret_as_uint64"),
+    ),
+    (
+      "f32",
+      "Float",
+      "u32",
+      TypeFnCall("Float", "reinterpret_from_uint"),
+      Method("reinterpret_as_uint"),
+    ),
+    (
+      "f64",
+      "Double",
+      "u64",
+      Method("reinterpret_as_double"),
+      Method("reinterpret_as_uint64"),
+    ),
+  ]
+  for item in derived {
+    let (short, ty, base_short, read_conv, write_conv) = item
+    let ty_id = @elab.Ident::raw(ty)
+    for end in endians {
+      let write_meth = @elab.Ident::raw("write_\{short}_\{end}")
+      let read_meth = @elab.Ident::raw("read_\{short}_\{end}")
+      let base_write = @elab.Ident::raw("write_\{base_short}_\{end}")
+      let base_read = @elab.Ident::raw("read_\{base_short}_\{end}")
+      let write_arg = write_conv_quote(write_conv)
+      let read_expr = read_conv_quote(
+        read_conv,
+        @graft.quote! { self.$base_read() },
+      )
+      items.push(
+        @graft.quote! {
+          #inline
+          pub fn StreamWriter::$write_meth(
+            self : StreamWriter,
+            v : $ty_id,
+          ) -> Unit raise ReprError {
+            self.$base_write($write_arg)
+          }
+        },
+      )
+      items.push(
+        @graft.quote! {
+          #inline
+          pub fn StreamReader::$read_meth(
+            self : StreamReader,
+          ) -> $ty_id raise ReprError {
+            $read_expr
+          }
+        },
+      )
+    }
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="stream_endian_codecs (32 methods)",
+  )
+}
+
+///|
+/// Generates transparent single-field wrapper structs (`Le[T]`, `Transparent[T]`)
+/// forwarding `Fixed` and `Wire` directly to `T`.
+#graft.decl_elab("fixed_wrappers")
+pub fn macro_fixed_wrappers(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (_, raw_body, span) = require_const_expr(
+    site,
+    "@repr_gen.fixed_wrappers!",
+  )
+  let entries = parse_non_empty_entries(raw_body)
+  if entries.is_empty() {
+    raise @elab.ElabFail::error(
+      "@repr_gen.fixed_wrappers! requires at least one wrapper name",
+      span~,
+    )
+  }
+  let items : Array[@elab.Quote] = []
+  for name in entries {
+    let name_id = @elab.Ident::raw(name)
+    items.push(
+      @graft.quote! {
+        #derive(Eq, Debug)
+        pub(all) struct $name_id[T](T)
+      },
+    )
+    items.push(
+      @graft.quote! {
+        pub impl[T : Fixed] Fixed for $name_id[T] with fn layout() {
+          T::layout()
+        }
+      },
+    )
+    items.push(
+      @graft.quote! {
+        pub impl[T : Fixed] Fixed for $name_id[T] with fn decode_fixed(r) {
+          $name_id(T::decode_fixed(r))
+        }
+      },
+    )
+    items.push(
+      @graft.quote! {
+        pub impl[T : Fixed] Fixed for $name_id[T] with fn encode_fixed(self, w) {
+          let $name_id(inner) = self
+          T::encode_fixed(inner, w)
+        }
+      },
+    )
+    items.push(
+      @graft.quote! {
+        pub impl[T : Wire] Wire for $name_id[T] with fn encode(self, w) {
+          let $name_id(inner) = self
+          Wire::encode(inner, w)
+        }
+      },
+    )
+    items.push(
+      @graft.quote! {
+        pub impl[T : Wire] Wire for $name_id[T] with fn decode(r) {
+          $name_id(Wire::decode(r))
+        }
+      },
+    )
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="fixed_wrappers (\{entries.length()} wrappers)",
+  )
+}
+
+///|
+/// Generates a fixed-length `#valtype` byte wrapper struct (`Bytes4`..`Bytes64`)
+/// with `Eq`, `Compare`, `Hash`, `Debug`, `Default`, checked constructors,
+/// indexing, `Fixed`, and raw `Wire` implementations.
+#graft.decl_elab("fixed_bytes")
+pub fn macro_fixed_bytes(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (const_name, raw_body, span) = require_const_expr(
+    site,
+    "@repr_gen.fixed_bytes!",
+  )
+  let name = const_name.trim().to_owned()
+  if name.is_empty() {
+    raise @elab.ElabFail::error(
+      "@repr_gen.fixed_bytes! must be bound via `const BytesN = @repr_gen.fixed_bytes! { N }`",
+      span~,
+    )
+  }
+  let raw_n = raw_body.trim().to_owned()
+  guard @elab.parse_positive_int(raw_n) is Some(n) else {
+    raise @elab.ElabFail::error(
+      "@repr_gen.fixed_bytes! expected positive byte length (got '\{raw_n}')",
+      span~,
+    )
+  }
+  let name_id = @elab.Ident::raw(name)
+  let layout_id = @elab.Ident::raw("layout_bytes\{n}")
+  let method_id = @elab.Ident::raw("bytes\{n}")
+  let items : Array[@elab.Quote] = [
+    @graft.quote! {
+      #valtype
+      #derive(Eq, Compare, Hash, Debug)
+      struct $name_id {
+        raw : Bytes
+      }
+    },
+    @graft.quote! {
+      pub let $layout_id : Layout = { size: $n, align: 1, }
+    },
+    @graft.quote! {
+      pub extend $name_id with Eq::{equal}
+    },
+    @graft.quote! {
+      pub impl Default for $name_id with fn default() {
+        $name_id::zero()
+      }
+    },
+    @graft.quote! {
+      pub fn $name_id::length(self : $name_id) -> Int32 {
+        ignore(self)
+        $n
+      }
+    },
+    @graft.quote! {
+      pub fn $name_id::as_view(self : $name_id) -> BytesView {
+        self.raw[:]
+      }
+    },
+    @graft.quote! {
+      pub fn $name_id::zero() -> $name_id {
+        { raw: Bytes::make($n, b'\x00'), }
+      }
+    },
+    @graft.quote! {
+      pub fn $name_id::from_bytes(bytes : Bytes) -> $name_id raise ReprError {
+        let len = bytes.length()
+        guard len == $n else { raise LengthMismatch(expected=$n, actual=len) }
+        { raw: bytes, }
+      }
+    },
+    @graft.quote! {
+      pub fn $name_id::from_view(view : BytesView) -> $name_id raise ReprError {
+        let len = view.length()
+        guard len == $n else { raise LengthMismatch(expected=$n, actual=len) }
+        { raw: view.to_owned(), }
+      }
+    },
+    @graft.quote! {
+      pub fn $name_id::as_bytes(self : $name_id) -> Bytes {
+        self.raw
+      }
+    },
+    @graft.quote! {
+      pub fn $name_id::get(self : $name_id, i : Int32) -> Byte? {
+        if i >= 0 && i < $n {
+          Some(self.raw[i])
+        } else {
+          None
+        }
+      }
+    },
+    @graft.quote! {
+      #alias("_[_]")
+      pub fn $name_id::at(self : $name_id, i : Int32) -> Byte {
+        self.raw[i]
+      }
+    },
+    @graft.quote! {
+      pub impl Fixed for $name_id with fn layout() {
+        $layout_id
+      }
+    },
+    @graft.quote! {
+      pub impl Fixed for $name_id with fn decode_fixed(r) {
+        { raw: r.bytes(0, $n), }
+      }
+    },
+    @graft.quote! {
+      pub impl Fixed for $name_id with fn encode_fixed(self, w) {
+        w.bytes(0, self.raw[:])
+      }
+    },
+    @graft.quote! {
+      pub impl Wire for $name_id with fn encode(self, w) {
+        w.write_raw_bytes(self.raw[:])
+      }
+    },
+    @graft.quote! {
+      pub impl Wire for $name_id with fn decode(r) {
+        { raw: r.read_raw_bytes($n), }
+      }
+    },
+    @graft.quote! {
+      #inline
+      pub fn ReadSlice::$method_id(
+        self : ReadSlice,
+        offset : Int32,
+      ) -> $name_id raise ReprError {
+        self.check_pos(offset, $n)
+        $name_id::{ raw: self.bytes_unchecked(offset, $n), }
+      }
+    },
+    @graft.quote! {
+      #inline
+      pub fn WriteSlice::$method_id(
+        self : WriteSlice,
+        offset : Int32,
+        v : $name_id,
+      ) -> Unit raise ReprError {
+        self.check_pos(offset, $n)
+        self.data.blit_from_bytes(self.base + offset, v.raw, 0, $n)
+      }
+    },
+    @graft.quote! {
+      #inline
+      pub fn ReadCursor::$method_id(self : ReadCursor) -> $name_id raise ReprError {
+        let off = self.next_off_pow2($n, 0)
+        $name_id::{ raw: self.slice.bytes_unchecked(off, $n), }
+      }
+    },
+    @graft.quote! {
+      #inline
+      pub fn WriteCursor::$method_id(
+        self : WriteCursor,
+        v : $name_id,
+      ) -> Unit raise ReprError {
+        let off = self.next_off_pow2($n, 0)
+        self.slice.data.blit_from_bytes(self.slice.base + off, v.raw, 0, $n)
+      }
+    },
+  ]
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="fixed_bytes \{name} (\{n} bytes)",
+  )
+}
+
+///|
+/// Generates `#inline` `Fixed` (little-endian default) and `EndianFixed`
+/// (big-endian) trait implementations for scalar types.
+///
+/// Entry format: `Type: layout_const, le_method, be_method;`
+#graft.decl_elab("scalar_fixed")
+pub fn macro_scalar_fixed(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (_, raw_body, span) = require_const_expr(site, "@repr_gen.scalar_fixed!")
+  let entries = parse_non_empty_entries(raw_body)
+  if entries.is_empty() {
+    raise @elab.ElabFail::error(
+      "@repr_gen.scalar_fixed! requires at least one `Type: layout, le, be;` entry",
+      span~,
+    )
+  }
+  let items : Array[@elab.Quote] = []
+  for entry in entries {
+    guard entry.find(":") is Some(colon_idx) else {
+      raise @elab.ElabFail::error(
+        "@repr_gen.scalar_fixed! missing ':' in entry '\{entry}'",
+        span~,
+      )
+    }
+    let ty = entry.clamped_view(
+      start=0,
+      end=colon_idx,
+    ).to_owned().trim().to_owned()
+    let rhs = entry.clamped_view(
+      start=colon_idx + 1,
+      end=entry.length(),
+    ).to_owned()
+    let args = @elab.split_csv_args(rhs)
+    if ty.is_empty() || args.length() != 3 {
+      raise @elab.ElabFail::error(
+        "@repr_gen.scalar_fixed! entry '\{entry}' must have format `Type: layout, le_method, be_method`",
+        span~,
+      )
+    }
+    let ty_id = @elab.Ident::raw(ty)
+    let layout_id = @elab.Ident::raw(args[0])
+    let le_id = @elab.Ident::raw(args[1])
+    let be_id = @elab.Ident::raw(args[2])
+
+    items.push(
+      @graft.quote! {
+        #inline
+        pub impl Fixed for $ty_id with fn layout() {
+          $layout_id
+        }
+      },
+    )
+    items.push(
+      @graft.quote! {
+        #inline
+        pub impl Fixed for $ty_id with fn decode_fixed(r) {
+          r.$le_id(0)
+        }
+      },
+    )
+    items.push(
+      @graft.quote! {
+        #inline
+        pub impl Fixed for $ty_id with fn encode_fixed(self, w) {
+          w.$le_id(0, self)
+        }
+      },
+    )
+    items.push(
+      @graft.quote! {
+        #inline
+        pub impl EndianFixed for $ty_id with fn decode_be_fixed(r) {
+          r.$be_id(0)
+        }
+      },
+    )
+    items.push(
+      @graft.quote! {
+        #inline
+        pub impl EndianFixed for $ty_id with fn encode_be_fixed(self, w) {
+          w.$be_id(0, self)
+        }
+      },
+    )
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="scalar_fixed (\{entries.length()} scalars)",
+  )
+}
+
+///|
+/// Generates `Wire` trait implementations delegating to `StreamWriter::write_<m>`
+/// and `StreamReader::read_<m>`.
+///
+/// Entry format: `Type: method_suffix;`
+#graft.decl_elab("scalar_wire")
+pub fn macro_scalar_wire(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (_, raw_body, span) = require_const_expr(site, "@repr_gen.scalar_wire!")
+  let entries = parse_non_empty_entries(raw_body)
+  if entries.is_empty() {
+    raise @elab.ElabFail::error(
+      "@repr_gen.scalar_wire! requires at least one `Type: method_suffix;` entry",
+      span~,
+    )
+  }
+  let items : Array[@elab.Quote] = []
+  for entry in entries {
+    guard entry.find(":") is Some(colon_idx) else {
+      raise @elab.ElabFail::error(
+        "@repr_gen.scalar_wire! missing ':' in entry '\{entry}'",
+        span~,
+      )
+    }
+    let ty = entry.clamped_view(
+      start=0,
+      end=colon_idx,
+    ).to_owned().trim().to_owned()
+    let method_suffix = entry.clamped_view(
+      start=colon_idx + 1,
+      end=entry.length(),
+    ).to_owned().trim().to_owned()
+    if ty.is_empty() || method_suffix.is_empty() {
+      raise @elab.ElabFail::error(
+        "@repr_gen.scalar_wire! entry '\{entry}' must have format `Type: method_suffix`",
+        span~,
+      )
+    }
+    let ty_id = @elab.Ident::raw(ty)
+    let write_id = @elab.Ident::raw("write_\{method_suffix}")
+    let read_id = @elab.Ident::raw("read_\{method_suffix}")
+    items.push(
+      @graft.quote! {
+        pub impl Wire for $ty_id with fn encode(self, w) {
+          w.$write_id(self)
+        }
+      },
+    )
+    items.push(
+      @graft.quote! {
+        pub impl Wire for $ty_id with fn decode(r) {
+          r.$read_id()
+        }
+      },
+    )
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="scalar_wire (\{entries.length()} scalars)",
+  )
+}
+
+///|
+/// Generates a varint newtype wrapper (`VarUInt32`, `VarUInt64`, `VarInt32`, `VarInt64`)
+/// with `#derive(Eq, Compare, Hash, Debug)`, `pub extend ... with Eq::{equal}`,
+/// and `impl Wire`.
+///
+/// Usage: `const VarUInt32 = @repr_gen.varint_wire! { UInt32, var_u32 }`
+#graft.decl_elab("varint_wire")
+pub fn macro_varint_wire(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (const_name, raw_body, span) = require_const_expr(
+    site,
+    "@repr_gen.varint_wire!",
+  )
+  let name = const_name.trim().to_owned()
+  if name.is_empty() {
+    raise @elab.ElabFail::error(
+      "@repr_gen.varint_wire! must be bound via `const VarX = @repr_gen.varint_wire! { Inner, method_suffix }`",
+      span~,
+    )
+  }
+  let args = @elab.split_csv_args(raw_body)
+  if args.length() != 2 || args[0].is_empty() || args[1].is_empty() {
+    raise @elab.ElabFail::error(
+      "@repr_gen.varint_wire! expected `InnerType, method_suffix` (got '\{raw_body}')",
+      span~,
+    )
+  }
+  let inner = args[0]
+  let method_suffix = args[1]
+  let name_id = @elab.Ident::raw(name)
+  let inner_id = @elab.Ident::raw(inner)
+  let write_id = @elab.Ident::raw("write_\{method_suffix}")
+  let read_id = @elab.Ident::raw("read_\{method_suffix}")
+  let items : Array[@elab.Quote] = [
+    @graft.quote! {
+      #derive(Eq, Compare, Hash, Debug)
+      pub(all) struct $name_id($inner_id)
+    },
+    @graft.quote! {
+      pub extend $name_id with Eq::{equal}
+    },
+    @graft.quote! {
+      pub impl Wire for $name_id with fn encode(self, w) {
+        let $name_id(v) = self
+        w.$write_id(v)
+      }
+    },
+    @graft.quote! {
+      pub impl Wire for $name_id with fn decode(r) {
+        $name_id(r.$read_id())
+      }
+    },
+  ]
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="varint_wire \{name}(\{inner})",
+  )
+}
+
+///|
+/// Generates depth-guarded `Wire` trait implementations for positional tuples
+/// across an inclusive arity range (e.g. `2..=8`).
+#graft.decl_elab("tuple_wire")
+pub fn macro_tuple_wire(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  let (_, raw_body, span) = require_const_expr(site, "@repr_gen.tuple_wire!")
+  let (lo, hi) = match parse_tuple_range(raw_body) {
+    Ok(r) => r
+    Err(msg) => raise @elab.ElabFail::error(msg, span~)
+  }
+  let items : Array[@elab.Quote] = []
+  let mut arity = lo
+  while arity <= hi {
+    let bounds : Array[@elab.Quote] = []
+    let tparams : Array[@elab.Ident] = []
+    let binds : Array[@elab.Ident] = []
+    let encode_stmts : Array[@elab.Quote] = []
+    let decode_elems : Array[@elab.Quote] = []
+    for i in 0..<arity {
+      let tp = @elab.Ident::raw(type_param_name(i))
+      let bv = @elab.Ident::raw(binding_name(i))
+      tparams.push(tp)
+      bounds.push(@graft.quote! { $tp : Wire })
+      binds.push(bv)
+      encode_stmts.push(@graft.quote! { Wire::encode($bv, w) })
+      decode_elems.push(@graft.quote! { Wire::decode(r) })
+    }
+    items.push(
+      @graft.quote! {
+        pub impl[$*(bounds, ", ")] Wire for ($*(tparams, ", ")) with fn encode(
+          self,
+          w,
+        ) {
+          w.enter_depth()
+          defer w.leave_depth()
+          let ($*(binds, ", ")) = self
+          $*(encode_stmts, "\n  ")
+        }
+      },
+    )
+    items.push(
+      @graft.quote! {
+        pub impl[$*(bounds, ", ")] Wire for ($*(tparams, ", ")) with fn decode(
+          r,
+        ) {
+          r.enter_depth()
+          defer r.leave_depth()
+          ($*(decode_elems, ", "))
+        }
+      },
+    )
+    arity = arity + 1
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="tuple_wire (\{lo}..=\{hi})",
+  )
+}

@@ -1,0 +1,658 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/repr"
+
+import {
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub const DEFAULT_MAX_BYTES : Int32 = 16777216
+
+pub const DEFAULT_MAX_DEPTH : Int32 = 64
+
+pub const DEFAULT_MAX_ELEMENTS : Int32 = 1_000_000
+
+pub fn[T : Fixed] align_of_val(T) -> Int32
+
+pub fn align_up(Int32, Int32) -> Int32 raise ReprError
+
+pub fn check_reserved_bits_u32(UInt32, UInt32) -> Unit raise ReprError
+
+pub fn check_reserved_bits_u64(UInt64, UInt64) -> Unit raise ReprError
+
+pub fn[T : Wire] decode_bytes(Bytes, limits? : DecodeLimits) -> T raise ReprError
+
+pub fn[T : Fixed] decode_fixed_bytes(Bytes, offset? : Int32) -> T raise ReprError
+
+pub fn[T : Fixed] decode_fixed_bytes_exact(Bytes) -> T raise ReprError
+
+pub fn[T : Wire] decode_view(BytesView, limits? : DecodeLimits) -> T raise ReprError
+
+pub fn[T : Wire] encode_bytes(T, max_depth? : Int32, max_bytes? : Int32) -> Bytes raise ReprError
+
+pub fn[H : Fixed, E : Fixed] encode_fam(H, ArrayView[E]) -> Bytes raise ReprError
+
+pub fn[T : Fixed] encode_fixed_bytes(T) -> Bytes raise ReprError
+
+pub fn get_bits_u32(UInt32, Int32, Int32) -> UInt32 raise ReprError
+
+pub fn get_bits_u64(UInt64, Int32, Int32) -> UInt64 raise ReprError
+
+pub fn get_signed_bits_i32(UInt32, Int32, Int32) -> Int32 raise ReprError
+
+pub fn get_signed_bits_i64(UInt64, Int32, Int32) -> Int64 raise ReprError
+
+pub fn is_power_of_two(Int32) -> Bool
+
+pub let layout_bool : Layout
+
+pub let layout_bytes16 : Layout
+
+pub let layout_bytes32 : Layout
+
+pub let layout_bytes4 : Layout
+
+pub let layout_bytes64 : Layout
+
+pub let layout_bytes8 : Layout
+
+pub let layout_char : Layout
+
+pub let layout_f32 : Layout
+
+pub let layout_f64 : Layout
+
+pub let layout_i16 : Layout
+
+pub let layout_i32 : Layout
+
+pub let layout_i64 : Layout
+
+pub fn[T : Fixed] layout_of_val(T) -> Layout
+
+pub let layout_u16 : Layout
+
+pub let layout_u32 : Layout
+
+pub let layout_u64 : Layout
+
+pub let layout_u8 : Layout
+
+pub fn[T : Fixed] read_fixed(BytesView, offset? : Int32) -> T raise ReprError
+
+pub fn[T : Fixed] read_fixed_exact(BytesView) -> T raise ReprError
+
+pub fn[T : Fixed] read_fixed_from_array(FixedArray[Byte], offset? : Int32) -> T raise ReprError
+
+pub fn[T : Wire] read_wire(StreamReader) -> T raise ReprError
+
+pub fn set_bits_u32(UInt32, Int32, Int32, UInt32) -> UInt32 raise ReprError
+
+pub fn set_bits_u64(UInt64, Int32, Int32, UInt64) -> UInt64 raise ReprError
+
+pub fn[T : Fixed] size_of_val(T) -> Int32
+
+pub fn[H : Fixed, E : Fixed] split_fam(BytesView, Int32) -> (H, FixedSlice[E]) raise ReprError
+
+pub fn[T : Fixed] validate_fixed(Type[T], BytesView) -> Unit raise ReprError
+
+pub fn[T : Fixed] write_fixed(FixedArray[Byte], Int32, T) -> Unit raise ReprError
+
+pub fn[T : Wire] write_wire(StreamWriter, T) -> Unit raise ReprError
+
+// Errors
+#non_exhaustive
+#derive(Eq, @debug.Debug)
+pub(all) suberror ReprError {
+  OutOfBounds(offset~ : Int32, need~ : Int32, available~ : Int32)
+  InvalidLayout(size~ : Int32, align~ : Int32)
+  InvalidLength(Int32)
+  Overflow
+  UnexpectedEof(need~ : Int32, remaining~ : Int32)
+  TrailingBytes(Int32)
+  LengthMismatch(expected~ : Int32, actual~ : Int32)
+  LimitExceeded(LimitKind)
+  InvalidBool(Byte)
+  InvalidChar(UInt32)
+  InvalidDiscriminant(Int32)
+  InvalidUtf8
+}
+pub fn ReprError::equal(Self, Self) -> Bool
+pub fn ReprError::to_string(Self) -> String
+pub impl Show for ReprError
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) struct Be[T](T)
+pub impl[T : EndianFixed] Fixed for Be[T]
+pub impl[T : Wire] Wire for Be[T]
+
+#derive(Eq, @debug.Debug)
+pub(all) enum BitOrder {
+  Lsb0
+  Msb0
+}
+pub fn BitOrder::equal(Self, Self) -> Bool
+
+type BitReader
+pub fn BitReader::align_to_byte(Self) -> Unit
+pub fn BitReader::bits_remaining(Self) -> Int64
+pub fn BitReader::from_view(BytesView, order? : BitOrder) -> Self
+pub fn BitReader::read_bit(Self) -> Bool raise ReprError
+pub fn BitReader::read_i32(Self, Int32) -> Int32 raise ReprError
+pub fn BitReader::read_i64(Self, Int32) -> Int64 raise ReprError
+pub fn BitReader::read_u32(Self, Int32) -> UInt32 raise ReprError
+pub fn BitReader::read_u64(Self, Int32) -> UInt64 raise ReprError
+
+type BitWriter
+pub fn BitWriter::align_to_byte(Self) -> Unit
+pub fn BitWriter::new(capacity? : Int32, order? : BitOrder) -> Self
+pub fn BitWriter::to_bytes(Self) -> Bytes
+pub fn BitWriter::write_bit(Self, Bool) -> Unit
+pub fn BitWriter::write_i32(Self, Int32, Int32) -> Unit raise ReprError
+pub fn BitWriter::write_i64(Self, Int64, Int32) -> Unit raise ReprError
+pub fn BitWriter::write_u32(Self, UInt32, Int32) -> Unit raise ReprError
+pub fn BitWriter::write_u64(Self, UInt64, Int32) -> Unit raise ReprError
+
+#derive(Compare, Eq, Hash, @debug.Debug)
+type Bytes16
+pub fn Bytes16::as_bytes(Self) -> Bytes
+pub fn Bytes16::as_view(Self) -> BytesView
+#alias("_[_]")
+pub fn Bytes16::at(Self, Int32) -> Byte
+pub fn Bytes16::equal(Self, Self) -> Bool
+pub fn Bytes16::from_bytes(Bytes) -> Self raise ReprError
+pub fn Bytes16::from_view(BytesView) -> Self raise ReprError
+pub fn Bytes16::get(Self, Int32) -> Byte?
+pub fn Bytes16::length(Self) -> Int32
+pub fn Bytes16::zero() -> Self
+pub impl Fixed for Bytes16
+pub impl Wire for Bytes16
+pub impl Default for Bytes16
+
+#derive(Compare, Eq, Hash, @debug.Debug)
+type Bytes32
+pub fn Bytes32::as_bytes(Self) -> Bytes
+pub fn Bytes32::as_view(Self) -> BytesView
+#alias("_[_]")
+pub fn Bytes32::at(Self, Int32) -> Byte
+pub fn Bytes32::equal(Self, Self) -> Bool
+pub fn Bytes32::from_bytes(Bytes) -> Self raise ReprError
+pub fn Bytes32::from_view(BytesView) -> Self raise ReprError
+pub fn Bytes32::get(Self, Int32) -> Byte?
+pub fn Bytes32::length(Self) -> Int32
+pub fn Bytes32::zero() -> Self
+pub impl Fixed for Bytes32
+pub impl Wire for Bytes32
+pub impl Default for Bytes32
+
+#derive(Compare, Eq, Hash, @debug.Debug)
+type Bytes4
+pub fn Bytes4::as_bytes(Self) -> Bytes
+pub fn Bytes4::as_view(Self) -> BytesView
+#alias("_[_]")
+pub fn Bytes4::at(Self, Int32) -> Byte
+pub fn Bytes4::equal(Self, Self) -> Bool
+pub fn Bytes4::from_bytes(Bytes) -> Self raise ReprError
+pub fn Bytes4::from_view(BytesView) -> Self raise ReprError
+pub fn Bytes4::get(Self, Int32) -> Byte?
+pub fn Bytes4::length(Self) -> Int32
+pub fn Bytes4::zero() -> Self
+pub impl Fixed for Bytes4
+pub impl Wire for Bytes4
+pub impl Default for Bytes4
+
+#derive(Compare, Eq, Hash, @debug.Debug)
+type Bytes64
+pub fn Bytes64::as_bytes(Self) -> Bytes
+pub fn Bytes64::as_view(Self) -> BytesView
+#alias("_[_]")
+pub fn Bytes64::at(Self, Int32) -> Byte
+pub fn Bytes64::equal(Self, Self) -> Bool
+pub fn Bytes64::from_bytes(Bytes) -> Self raise ReprError
+pub fn Bytes64::from_view(BytesView) -> Self raise ReprError
+pub fn Bytes64::get(Self, Int32) -> Byte?
+pub fn Bytes64::length(Self) -> Int32
+pub fn Bytes64::zero() -> Self
+pub impl Fixed for Bytes64
+pub impl Wire for Bytes64
+pub impl Default for Bytes64
+
+#derive(Compare, Eq, Hash, @debug.Debug)
+type Bytes8
+pub fn Bytes8::as_bytes(Self) -> Bytes
+pub fn Bytes8::as_view(Self) -> BytesView
+#alias("_[_]")
+pub fn Bytes8::at(Self, Int32) -> Byte
+pub fn Bytes8::equal(Self, Self) -> Bool
+pub fn Bytes8::from_bytes(Bytes) -> Self raise ReprError
+pub fn Bytes8::from_view(BytesView) -> Self raise ReprError
+pub fn Bytes8::get(Self, Int32) -> Byte?
+pub fn Bytes8::length(Self) -> Int32
+pub fn Bytes8::zero() -> Self
+pub impl Fixed for Bytes8
+pub impl Wire for Bytes8
+pub impl Default for Bytes8
+
+#derive(Eq, @debug.Debug)
+pub struct DecodeLimits {
+  max_depth : Int32
+  max_bytes : Int32
+  max_elements : Int32
+  max_zero_sized : Int32
+}
+pub fn DecodeLimits::default() -> Self
+pub fn DecodeLimits::equal(Self, Self) -> Bool
+pub fn DecodeLimits::new(max_depth? : Int32, max_bytes? : Int32, max_elements? : Int32, max_zero_sized? : Int32) -> Self raise ReprError
+pub fn DecodeLimits::untrusted() -> Self
+pub impl Default for DecodeLimits
+
+type FixedSlice[T]
+pub fn[T] FixedSlice::as_bytes_view(Self[T]) -> BytesView
+#alias("_[_]")
+pub fn[T : Fixed] FixedSlice::at(Self[T], Int32) -> T raise ReprError
+pub fn[T : Fixed] FixedSlice::from_view(BytesView) -> Self[T] raise ReprError
+pub fn[T : Fixed] FixedSlice::get(Self[T], Int32) -> T? raise ReprError
+pub fn[T] FixedSlice::is_empty(Self[T]) -> Bool
+pub fn[T] FixedSlice::length(Self[T]) -> Int32
+pub fn[T] FixedSlice::sub(Self[T], Int32, Int32) -> Self[T] raise ReprError
+pub fn[T : Fixed] FixedSlice::to_array(Self[T]) -> Array[T] raise ReprError
+
+#derive(Compare, Eq, Hash, @debug.Debug)
+type Layout
+pub fn Layout::align(Self) -> Int32
+pub fn Layout::append_c(Self, Self) -> (Self, Int32) raise ReprError
+pub fn Layout::append_packed(Self, Self) -> (Self, Int32) raise ReprError
+pub fn Layout::array(Self, Int32) -> Self raise ReprError
+pub fn Layout::bytes(Int32) -> Self raise ReprError
+pub fn Layout::const_array(Self, Int32) -> Self
+pub fn Layout::const_new(Int32, align? : Int32) -> Self
+pub fn Layout::equal(Self, Self) -> Bool
+pub fn Layout::fam(Self, Self, Int32) -> (Self, Int32) raise ReprError
+pub fn Layout::new(Int32, align? : Int32) -> Self raise ReprError
+pub fn Layout::pad_to_align(Self) -> Self raise ReprError
+pub fn Layout::size(Self) -> Int32
+pub fn Layout::stride(Self) -> Int32 raise ReprError
+pub fn Layout::to_string(Self) -> String
+pub fn Layout::with_min_align(Self, Int32) -> Self raise ReprError
+pub impl Show for Layout
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Le[T](T)
+pub impl[T : Fixed] Fixed for Le[T]
+pub impl[T : Wire] Wire for Le[T]
+
+#derive(Eq, @debug.Debug)
+pub(all) enum LimitKind {
+  MaxDepth
+  MaxBytes
+  MaxElements
+  ZeroSizedSeq
+}
+pub fn LimitKind::equal(Self, Self) -> Bool
+pub impl Show for LimitKind
+
+type MutFixedSlice[T]
+pub fn[T : Fixed] MutFixedSlice::from_array(FixedArray[Byte], offset? : Int32, length? : Int32) -> Self[T] raise ReprError
+pub fn[T : Fixed] MutFixedSlice::get(Self[T], Int32) -> T raise ReprError
+pub fn[T] MutFixedSlice::is_empty(Self[T]) -> Bool
+pub fn[T] MutFixedSlice::length(Self[T]) -> Int32
+pub fn[T : Fixed] MutFixedSlice::set(Self[T], Int32, T) -> Unit raise ReprError
+pub fn[T] MutFixedSlice::sub(Self[T], Int32, Int32) -> Self[T] raise ReprError
+
+type ReadCursor
+pub fn[T : Fixed] ReadCursor::array(Self, Int32) -> Array[T] raise ReprError
+pub fn ReadCursor::bool(Self) -> Bool raise ReprError
+pub fn ReadCursor::bytes(Self, Int32) -> Bytes raise ReprError
+pub fn ReadCursor::bytes16(Self) -> Bytes16 raise ReprError
+pub fn ReadCursor::bytes32(Self) -> Bytes32 raise ReprError
+pub fn ReadCursor::bytes4(Self) -> Bytes4 raise ReprError
+pub fn ReadCursor::bytes64(Self) -> Bytes64 raise ReprError
+pub fn ReadCursor::bytes8(Self) -> Bytes8 raise ReprError
+pub fn ReadCursor::c_bool(Self) -> Bool raise ReprError
+pub fn ReadCursor::char_be(Self) -> Char raise ReprError
+pub fn ReadCursor::char_le(Self) -> Char raise ReprError
+pub fn ReadCursor::f32_be(Self) -> Float raise ReprError
+pub fn ReadCursor::f32_le(Self) -> Float raise ReprError
+pub fn ReadCursor::f64_be(Self) -> Double raise ReprError
+pub fn ReadCursor::f64_le(Self) -> Double raise ReprError
+pub fn[T : Fixed] ReadCursor::fixed(Self) -> T raise ReprError
+pub fn ReadCursor::i16_be(Self) -> Int16 raise ReprError
+pub fn ReadCursor::i16_le(Self) -> Int16 raise ReprError
+pub fn ReadCursor::i32_be(Self) -> Int32 raise ReprError
+pub fn ReadCursor::i32_le(Self) -> Int32 raise ReprError
+pub fn ReadCursor::i64_be(Self) -> Int64 raise ReprError
+pub fn ReadCursor::i64_le(Self) -> Int64 raise ReprError
+pub fn ReadCursor::position(Self) -> Int32
+pub fn ReadCursor::remaining(Self) -> Int32
+pub fn ReadCursor::skip(Self, Int32) -> Unit raise ReprError
+pub fn ReadCursor::u16_be(Self) -> UInt16 raise ReprError
+pub fn ReadCursor::u16_le(Self) -> UInt16 raise ReprError
+pub fn ReadCursor::u32_be(Self) -> UInt32 raise ReprError
+pub fn ReadCursor::u32_le(Self) -> UInt32 raise ReprError
+pub fn ReadCursor::u64_be(Self) -> UInt64 raise ReprError
+pub fn ReadCursor::u64_le(Self) -> UInt64 raise ReprError
+pub fn ReadCursor::u8(Self) -> Byte raise ReprError
+
+type ReadSlice
+pub fn ReadSlice::bool(Self, Int32) -> Bool raise ReprError
+pub fn ReadSlice::bytes(Self, Int32, Int32) -> Bytes raise ReprError
+pub fn ReadSlice::bytes16(Self, Int32) -> Bytes16 raise ReprError
+pub fn ReadSlice::bytes32(Self, Int32) -> Bytes32 raise ReprError
+pub fn ReadSlice::bytes4(Self, Int32) -> Bytes4 raise ReprError
+pub fn ReadSlice::bytes64(Self, Int32) -> Bytes64 raise ReprError
+pub fn ReadSlice::bytes8(Self, Int32) -> Bytes8 raise ReprError
+pub fn ReadSlice::bytes_exact(Self, Int32, Int32) -> Bytes raise ReprError
+pub fn ReadSlice::c_bool(Self, Int32) -> Bool raise ReprError
+pub fn ReadSlice::c_cursor(Self) -> ReadCursor
+pub fn ReadSlice::char_be(Self, Int32) -> Char raise ReprError
+pub fn ReadSlice::char_le(Self, Int32) -> Char raise ReprError
+pub fn ReadSlice::f32_be(Self, Int32) -> Float raise ReprError
+pub fn ReadSlice::f32_le(Self, Int32) -> Float raise ReprError
+pub fn ReadSlice::f64_be(Self, Int32) -> Double raise ReprError
+pub fn ReadSlice::f64_le(Self, Int32) -> Double raise ReprError
+pub fn[T : Fixed] ReadSlice::fixed(Self, Int32) -> T raise ReprError
+pub fn[T : Fixed] ReadSlice::fixed_array(Self, Int32, Int32) -> Array[T] raise ReprError
+pub fn ReadSlice::from_array(FixedArray[Byte], offset? : Int32, length? : Int32) -> Self raise ReprError
+pub fn ReadSlice::from_array_view(ArrayView[Byte]) -> Self
+pub fn ReadSlice::from_bytes(Bytes) -> Self
+pub fn ReadSlice::from_bytes_range(Bytes, offset? : Int32, length? : Int32) -> Self raise ReprError
+pub fn ReadSlice::from_view(BytesView) -> Self
+pub fn ReadSlice::i16_be(Self, Int32) -> Int16 raise ReprError
+pub fn ReadSlice::i16_le(Self, Int32) -> Int16 raise ReprError
+pub fn ReadSlice::i32_be(Self, Int32) -> Int32 raise ReprError
+pub fn ReadSlice::i32_le(Self, Int32) -> Int32 raise ReprError
+pub fn ReadSlice::i64_be(Self, Int32) -> Int64 raise ReprError
+pub fn ReadSlice::i64_le(Self, Int32) -> Int64 raise ReprError
+pub fn ReadSlice::is_zero_range(Self, Int32, Int32) -> Bool raise ReprError
+pub fn ReadSlice::length(Self) -> Int32
+pub fn ReadSlice::packed_cursor(Self) -> ReadCursor
+pub fn ReadSlice::sub(Self, Int32, Int32) -> Self raise ReprError
+pub fn ReadSlice::u16_be(Self, Int32) -> UInt16 raise ReprError
+pub fn ReadSlice::u16_le(Self, Int32) -> UInt16 raise ReprError
+pub fn ReadSlice::u32_be(Self, Int32) -> UInt32 raise ReprError
+pub fn ReadSlice::u32_le(Self, Int32) -> UInt32 raise ReprError
+pub fn ReadSlice::u64_be(Self, Int32) -> UInt64 raise ReprError
+pub fn ReadSlice::u64_le(Self, Int32) -> UInt64 raise ReprError
+pub fn ReadSlice::u8(Self, Int32) -> Byte raise ReprError
+
+type Scratch
+pub fn[T : Fixed] Scratch::decode_array_from(Self, Int32, (FixedArray[Byte], Int32) -> Unit raise) -> Array[T] raise
+pub fn[T : Fixed] Scratch::decode_from(Self, (FixedArray[Byte], Int32) -> Unit raise) -> T raise
+pub fn[T : Fixed] Scratch::encode_array_into(Self, ArrayView[T], (FixedArray[Byte], Int32) -> Unit raise) -> Unit raise
+pub fn[T : Fixed] Scratch::encode_into(Self, T, (FixedArray[Byte], Int32) -> Unit raise) -> Unit raise
+pub fn Scratch::new(capacity? : Int32) -> Self
+pub fn Scratch::prepare(Self, Int32) -> FixedArray[Byte] raise ReprError
+
+type StreamReader
+pub fn StreamReader::consume_bytes(Self, Int32) -> Unit raise ReprError
+pub fn StreamReader::consume_element(Self) -> Unit raise ReprError
+pub fn StreamReader::consume_zero_sized(Self) -> Unit raise ReprError
+pub fn StreamReader::enter_depth(Self) -> Unit raise ReprError
+pub fn StreamReader::from_bytes(Bytes, limits? : DecodeLimits) -> Self
+pub fn StreamReader::from_view(BytesView, limits? : DecodeLimits) -> Self
+pub fn StreamReader::leave_depth(Self) -> Unit
+pub fn StreamReader::peek_u8(Self) -> Byte?
+pub fn StreamReader::position(Self) -> Int32
+pub fn StreamReader::read_bool(Self) -> Bool raise ReprError
+pub fn StreamReader::read_bytes_view(Self, Int32) -> BytesView raise ReprError
+pub fn StreamReader::read_f32_be(Self) -> Float raise ReprError
+pub fn StreamReader::read_f32_le(Self) -> Float raise ReprError
+pub fn StreamReader::read_f64_be(Self) -> Double raise ReprError
+pub fn StreamReader::read_f64_le(Self) -> Double raise ReprError
+pub fn[T : Fixed] StreamReader::read_fixed(Self) -> T raise ReprError
+pub fn[R] StreamReader::read_framed(Self, (Self) -> R raise ReprError) -> R raise ReprError
+pub fn StreamReader::read_i16_be(Self) -> Int16 raise ReprError
+pub fn StreamReader::read_i16_le(Self) -> Int16 raise ReprError
+pub fn StreamReader::read_i32_be(Self) -> Int32 raise ReprError
+pub fn StreamReader::read_i32_le(Self) -> Int32 raise ReprError
+pub fn StreamReader::read_i64_be(Self) -> Int64 raise ReprError
+pub fn StreamReader::read_i64_le(Self) -> Int64 raise ReprError
+pub fn StreamReader::read_raw_bytes(Self, Int32) -> Bytes raise ReprError
+pub fn StreamReader::read_u16_be(Self) -> UInt16 raise ReprError
+pub fn StreamReader::read_u16_le(Self) -> UInt16 raise ReprError
+pub fn StreamReader::read_u32_be(Self) -> UInt32 raise ReprError
+pub fn StreamReader::read_u32_le(Self) -> UInt32 raise ReprError
+pub fn StreamReader::read_u64_be(Self) -> UInt64 raise ReprError
+pub fn StreamReader::read_u64_le(Self) -> UInt64 raise ReprError
+pub fn StreamReader::read_u8(Self) -> Byte raise ReprError
+pub fn StreamReader::read_utf8(Self, Int32) -> String raise ReprError
+pub fn StreamReader::read_var_i32(Self) -> Int32 raise ReprError
+pub fn StreamReader::read_var_i64(Self) -> Int64 raise ReprError
+pub fn StreamReader::read_var_u32(Self) -> UInt32 raise ReprError
+pub fn StreamReader::read_var_u64(Self) -> UInt64 raise ReprError
+pub fn StreamReader::remaining(Self) -> Int32
+pub fn StreamReader::skip(Self, Int32) -> Unit raise ReprError
+pub fn StreamReader::sub_reader(Self, Int32) -> Self raise ReprError
+
+type StreamWriter
+pub fn StreamWriter::as_bytes_view(Self) -> BytesView
+pub fn StreamWriter::enter_depth(Self) -> Unit raise ReprError
+pub fn StreamWriter::leave_depth(Self) -> Unit
+pub fn StreamWriter::length(Self) -> Int32
+pub fn StreamWriter::new(capacity? : Int32, max_depth? : Int32, max_bytes? : Int32) -> Self
+pub fn StreamWriter::reset(Self) -> Unit
+pub fn StreamWriter::to_bytes(Self) -> Bytes
+pub fn[R] StreamWriter::with_bytes_view(Self, (BytesView) -> R raise?) -> R raise?
+pub fn StreamWriter::write_bool(Self, Bool) -> Unit raise ReprError
+pub fn StreamWriter::write_f32_be(Self, Float) -> Unit raise ReprError
+pub fn StreamWriter::write_f32_le(Self, Float) -> Unit raise ReprError
+pub fn StreamWriter::write_f64_be(Self, Double) -> Unit raise ReprError
+pub fn StreamWriter::write_f64_le(Self, Double) -> Unit raise ReprError
+pub fn[T : Fixed] StreamWriter::write_fixed(Self, T) -> Unit raise ReprError
+pub fn StreamWriter::write_framed(Self, (Self) -> Unit raise ReprError) -> Unit raise ReprError
+pub fn StreamWriter::write_i16_be(Self, Int16) -> Unit raise ReprError
+pub fn StreamWriter::write_i16_le(Self, Int16) -> Unit raise ReprError
+pub fn StreamWriter::write_i32_be(Self, Int32) -> Unit raise ReprError
+pub fn StreamWriter::write_i32_le(Self, Int32) -> Unit raise ReprError
+pub fn StreamWriter::write_i64_be(Self, Int64) -> Unit raise ReprError
+pub fn StreamWriter::write_i64_le(Self, Int64) -> Unit raise ReprError
+pub fn StreamWriter::write_raw_bytes(Self, BytesView) -> Unit raise ReprError
+pub fn StreamWriter::write_u16_be(Self, UInt16) -> Unit raise ReprError
+pub fn StreamWriter::write_u16_le(Self, UInt16) -> Unit raise ReprError
+pub fn StreamWriter::write_u32_be(Self, UInt32) -> Unit raise ReprError
+pub fn StreamWriter::write_u32_le(Self, UInt32) -> Unit raise ReprError
+pub fn StreamWriter::write_u64_be(Self, UInt64) -> Unit raise ReprError
+pub fn StreamWriter::write_u64_le(Self, UInt64) -> Unit raise ReprError
+pub fn StreamWriter::write_u8(Self, Byte) -> Unit raise ReprError
+pub fn StreamWriter::write_utf8(Self, String) -> Unit raise ReprError
+pub fn StreamWriter::write_var_i32(Self, Int32) -> Unit raise ReprError
+pub fn StreamWriter::write_var_i64(Self, Int64) -> Unit raise ReprError
+pub fn StreamWriter::write_var_u32(Self, UInt32) -> Unit raise ReprError
+pub fn StreamWriter::write_var_u64(Self, UInt64) -> Unit raise ReprError
+
+#derive(Eq, @debug.Debug)
+type StructLayout
+pub fn StructLayout::c(ArrayView[Layout], min_align? : Int32) -> Self raise ReprError
+pub fn StructLayout::const_c(ArrayView[Layout], min_align? : Int32) -> Self
+pub fn StructLayout::const_packed(ArrayView[Layout]) -> Self
+pub fn StructLayout::const_union_c(ArrayView[Layout], min_align? : Int32) -> Self
+pub fn StructLayout::equal(Self, Self) -> Bool
+pub fn StructLayout::field_count(Self) -> Int32
+pub fn StructLayout::layout(Self) -> Layout
+pub fn StructLayout::offset(Self, Int32) -> Int32 raise ReprError
+pub fn StructLayout::packed(ArrayView[Layout]) -> Self raise ReprError
+pub fn StructLayout::union_c(ArrayView[Layout], min_align? : Int32) -> Self raise ReprError
+
+#derive(Eq, @debug.Debug)
+type TaggedUnionLayout
+pub fn TaggedUnionLayout::c(Layout, ArrayView[Layout], min_align? : Int32) -> Self raise ReprError
+pub fn TaggedUnionLayout::equal(Self, Self) -> Bool
+pub fn TaggedUnionLayout::layout(Self) -> Layout
+pub fn TaggedUnionLayout::packed(Layout, ArrayView[Layout]) -> Self raise ReprError
+pub fn TaggedUnionLayout::payload_offset(Self) -> Int32
+pub fn TaggedUnionLayout::payload_size(Self) -> Int32
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Transparent[T](T)
+pub impl[T : Fixed] Fixed for Transparent[T]
+pub impl[T : Wire] Wire for Transparent[T]
+
+pub(all) enum Type[T] {
+  Type
+}
+pub fn[T : Fixed] Type::align(Self[T]) -> Int32
+pub fn[T : Fixed] Type::layout(Self[T]) -> Layout
+pub fn[T : Fixed] Type::size(Self[T]) -> Int32
+
+#derive(Compare, Eq, Hash, @debug.Debug)
+pub(all) struct VarInt32(Int32)
+pub fn VarInt32::equal(Self, Self) -> Bool
+pub impl Wire for VarInt32
+
+#derive(Compare, Eq, Hash, @debug.Debug)
+pub(all) struct VarInt64(Int64)
+pub fn VarInt64::equal(Self, Self) -> Bool
+pub impl Wire for VarInt64
+
+#derive(Compare, Eq, Hash, @debug.Debug)
+pub(all) struct VarUInt32(UInt32)
+pub fn VarUInt32::equal(Self, Self) -> Bool
+pub impl Wire for VarUInt32
+
+#derive(Compare, Eq, Hash, @debug.Debug)
+pub(all) struct VarUInt64(UInt64)
+pub fn VarUInt64::equal(Self, Self) -> Bool
+pub impl Wire for VarUInt64
+
+type WriteCursor
+pub fn[T : Fixed] WriteCursor::array(Self, ArrayView[T]) -> Unit raise ReprError
+pub fn WriteCursor::bool(Self, Bool) -> Unit raise ReprError
+pub fn WriteCursor::bytes(Self, BytesView) -> Unit raise ReprError
+pub fn WriteCursor::bytes16(Self, Bytes16) -> Unit raise ReprError
+pub fn WriteCursor::bytes32(Self, Bytes32) -> Unit raise ReprError
+pub fn WriteCursor::bytes4(Self, Bytes4) -> Unit raise ReprError
+pub fn WriteCursor::bytes64(Self, Bytes64) -> Unit raise ReprError
+pub fn WriteCursor::bytes8(Self, Bytes8) -> Unit raise ReprError
+pub fn WriteCursor::char_be(Self, Char) -> Unit raise ReprError
+pub fn WriteCursor::char_le(Self, Char) -> Unit raise ReprError
+pub fn WriteCursor::f32_be(Self, Float) -> Unit raise ReprError
+pub fn WriteCursor::f32_le(Self, Float) -> Unit raise ReprError
+pub fn WriteCursor::f64_be(Self, Double) -> Unit raise ReprError
+pub fn WriteCursor::f64_le(Self, Double) -> Unit raise ReprError
+pub fn WriteCursor::finish_pad(Self) -> Unit
+pub fn[T : Fixed] WriteCursor::fixed(Self, T) -> Unit raise ReprError
+pub fn WriteCursor::i16_be(Self, Int16) -> Unit raise ReprError
+pub fn WriteCursor::i16_le(Self, Int16) -> Unit raise ReprError
+pub fn WriteCursor::i32_be(Self, Int32) -> Unit raise ReprError
+pub fn WriteCursor::i32_le(Self, Int32) -> Unit raise ReprError
+pub fn WriteCursor::i64_be(Self, Int64) -> Unit raise ReprError
+pub fn WriteCursor::i64_le(Self, Int64) -> Unit raise ReprError
+pub fn WriteCursor::position(Self) -> Int32
+pub fn WriteCursor::remaining(Self) -> Int32
+pub fn WriteCursor::u16_be(Self, UInt16) -> Unit raise ReprError
+pub fn WriteCursor::u16_le(Self, UInt16) -> Unit raise ReprError
+pub fn WriteCursor::u32_be(Self, UInt32) -> Unit raise ReprError
+pub fn WriteCursor::u32_le(Self, UInt32) -> Unit raise ReprError
+pub fn WriteCursor::u64_be(Self, UInt64) -> Unit raise ReprError
+pub fn WriteCursor::u64_le(Self, UInt64) -> Unit raise ReprError
+pub fn WriteCursor::u8(Self, Byte) -> Unit raise ReprError
+
+type WriteSlice
+pub fn WriteSlice::bool(Self, Int32, Bool) -> Unit raise ReprError
+pub fn WriteSlice::bytes(Self, Int32, BytesView) -> Unit raise ReprError
+pub fn WriteSlice::bytes16(Self, Int32, Bytes16) -> Unit raise ReprError
+pub fn WriteSlice::bytes32(Self, Int32, Bytes32) -> Unit raise ReprError
+pub fn WriteSlice::bytes4(Self, Int32, Bytes4) -> Unit raise ReprError
+pub fn WriteSlice::bytes64(Self, Int32, Bytes64) -> Unit raise ReprError
+pub fn WriteSlice::bytes8(Self, Int32, Bytes8) -> Unit raise ReprError
+pub fn WriteSlice::bytes_exact(Self, Int32, Int32, BytesView) -> Unit raise ReprError
+pub fn WriteSlice::c_cursor(Self) -> WriteCursor
+pub fn WriteSlice::char_be(Self, Int32, Char) -> Unit raise ReprError
+pub fn WriteSlice::char_le(Self, Int32, Char) -> Unit raise ReprError
+pub fn WriteSlice::copy_from(Self, Int32, ReadSlice) -> Unit raise ReprError
+pub fn WriteSlice::f32_be(Self, Int32, Float) -> Unit raise ReprError
+pub fn WriteSlice::f32_le(Self, Int32, Float) -> Unit raise ReprError
+pub fn WriteSlice::f64_be(Self, Int32, Double) -> Unit raise ReprError
+pub fn WriteSlice::f64_le(Self, Int32, Double) -> Unit raise ReprError
+pub fn[T : Fixed] WriteSlice::fixed(Self, Int32, T) -> Unit raise ReprError
+pub fn[T : Fixed] WriteSlice::fixed_array(Self, Int32, Int32, ArrayView[T]) -> Unit raise ReprError
+pub fn WriteSlice::from_array(FixedArray[Byte], offset? : Int32, length? : Int32) -> Self raise ReprError
+pub fn WriteSlice::i16_be(Self, Int32, Int16) -> Unit raise ReprError
+pub fn WriteSlice::i16_le(Self, Int32, Int16) -> Unit raise ReprError
+pub fn WriteSlice::i32_be(Self, Int32, Int32) -> Unit raise ReprError
+pub fn WriteSlice::i32_le(Self, Int32, Int32) -> Unit raise ReprError
+pub fn WriteSlice::i64_be(Self, Int32, Int64) -> Unit raise ReprError
+pub fn WriteSlice::i64_le(Self, Int32, Int64) -> Unit raise ReprError
+pub fn WriteSlice::length(Self) -> Int32
+pub fn WriteSlice::packed_cursor(Self) -> WriteCursor
+pub fn WriteSlice::sub(Self, Int32, Int32) -> Self raise ReprError
+pub fn WriteSlice::to_bytes(Self) -> Bytes
+pub fn WriteSlice::u16_be(Self, Int32, UInt16) -> Unit raise ReprError
+pub fn WriteSlice::u16_le(Self, Int32, UInt16) -> Unit raise ReprError
+pub fn WriteSlice::u32_be(Self, Int32, UInt32) -> Unit raise ReprError
+pub fn WriteSlice::u32_le(Self, Int32, UInt32) -> Unit raise ReprError
+pub fn WriteSlice::u64_be(Self, Int32, UInt64) -> Unit raise ReprError
+pub fn WriteSlice::u64_le(Self, Int32, UInt64) -> Unit raise ReprError
+pub fn WriteSlice::u8(Self, Int32, Byte) -> Unit raise ReprError
+pub fn[T : Fixed] WriteSlice::write_union_variant(Self, Int32, Int32, T) -> Unit raise ReprError
+pub fn WriteSlice::zero_all(Self) -> Unit
+pub fn WriteSlice::zero_range(Self, Int32, Int32) -> Unit raise ReprError
+
+// Type aliases
+
+// Traits
+pub(open) trait EndianFixed : Fixed {
+  fn decode_be_fixed(ReadSlice) -> Self raise ReprError
+  fn encode_be_fixed(Self, WriteSlice) -> Unit raise ReprError
+}
+pub impl EndianFixed for Bool
+pub impl EndianFixed for Byte
+pub impl EndianFixed for Char
+pub impl EndianFixed for Int32
+pub impl EndianFixed for Int16
+pub impl EndianFixed for Int64
+pub impl EndianFixed for UInt32
+pub impl EndianFixed for UInt16
+pub impl EndianFixed for UInt64
+pub impl EndianFixed for Float
+pub impl EndianFixed for Double
+
+pub(open) trait Fixed {
+  fn layout() -> Layout
+  fn decode_fixed(ReadSlice) -> Self raise ReprError
+  fn encode_fixed(Self, WriteSlice) -> Unit raise ReprError
+}
+pub impl Fixed for Bool
+pub impl Fixed for Byte
+pub impl Fixed for Char
+pub impl Fixed for Int32
+pub impl Fixed for Int16
+pub impl Fixed for Int64
+pub impl Fixed for UInt32
+pub impl Fixed for UInt16
+pub impl Fixed for UInt64
+pub impl Fixed for Float
+pub impl Fixed for Double
+
+pub(open) trait Wire {
+  fn encode(Self, StreamWriter) -> Unit raise ReprError
+  fn decode(StreamReader) -> Self raise ReprError
+}
+pub impl Wire for Unit
+pub impl Wire for Bool
+pub impl Wire for Byte
+pub impl Wire for Char
+pub impl Wire for Int32
+pub impl Wire for Int16
+pub impl Wire for Int64
+pub impl Wire for UInt32
+pub impl Wire for UInt16
+pub impl Wire for UInt64
+pub impl Wire for Float
+pub impl Wire for Double
+pub impl Wire for String
+pub impl[T : Wire] Wire for T?
+pub impl[T : Wire] Wire for FixedArray[T]
+pub impl[T : Wire] Wire for ReadOnlyArray[T]
+pub impl Wire for Bytes
+pub impl[T : Wire] Wire for Array[T]
+pub impl[K : Wire + Eq + Hash, V : Wire] Wire for Map[K, V]
+pub impl[T : Wire, E : Wire] Wire for Result[T, E]
+pub impl[A : Wire, B : Wire] Wire for (A, B)
+pub impl[A : Wire, B : Wire, C : Wire] Wire for (A, B, C)
+pub impl[A : Wire, B : Wire, C : Wire, D : Wire] Wire for (A, B, C, D)
+pub impl[A : Wire, B : Wire, C : Wire, D : Wire, E : Wire] Wire for (A, B, C, D, E)
+pub impl[A : Wire, B : Wire, C : Wire, D : Wire, E : Wire, F : Wire] Wire for (A, B, C, D, E, F)
+pub impl[A : Wire, B : Wire, C : Wire, D : Wire, E : Wire, F : Wire, G : Wire] Wire for (A, B, C, D, E, F, G)
+pub impl[A : Wire, B : Wire, C : Wire, D : Wire, E : Wire, F : Wire, G : Wire, H : Wire] Wire for (A, B, C, D, E, F, G, H)

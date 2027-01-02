@@ -1,0 +1,429 @@
+///|
+fn cursor_step_pow2(
+  pos : Int32,
+  limit : Int32,
+  aligned : Bool,
+  size : Int32,
+  align_mask : Int32,
+) -> #(offset : Int32, pad : Int32, next_pos : Int32) raise ReprError {
+  let pad = if aligned { -pos & align_mask } else { 0 }
+  let rem = limit - pos
+  if pad > rem - size {
+    let oob_off = if pad <= 0x7FFF_FFFF - pos { pos + pad } else { pos }
+    raise_oob(oob_off, size, limit)
+  }
+  let offset = pos + pad
+  #(offset~, pad~, next_pos = offset + size)
+}
+
+///|
+/// Sequential reader over a `ReadSlice` with optional C ABI alignment.
+/// Performs a single bounds check per field via `next_off_pow2` / `next_off`.
+struct ReadCursor {
+  slice : ReadSlice
+  aligned : Bool
+  mut pos : Int32
+}
+
+///|
+#inline
+pub fn ReadCursor::position(self : ReadCursor) -> Int32 {
+  self.pos
+}
+
+///|
+#inline
+pub fn ReadCursor::remaining(self : ReadCursor) -> Int32 {
+  self.slice.len - self.pos
+}
+
+///|
+#inline
+fn ReadCursor::next_off_pow2(
+  self : ReadCursor,
+  size : Int32,
+  align_mask : Int32,
+) -> Int32 raise ReprError {
+  let step = cursor_step_pow2(
+    self.pos,
+    self.slice.len,
+    self.aligned,
+    size,
+    align_mask,
+  )
+  self.pos = step.next_pos
+  step.offset
+}
+
+///|
+fn ReadCursor::next_off(
+  self : ReadCursor,
+  size : Int32,
+  align : Int32,
+) -> Int32 raise ReprError {
+  let off = if self.aligned { align_up(self.pos, align) } else { self.pos }
+  self.slice.check(off, size)
+  self.pos = off + size
+  off
+}
+
+///|
+pub fn ReadCursor::skip(self : ReadCursor, n : Int32) -> Unit raise ReprError {
+  if n < 0 {
+    raise_invalid_len(n)
+  }
+  self.slice.check(self.pos, n)
+  self.pos += n
+}
+
+///|
+#inline
+pub fn ReadCursor::u8(self : ReadCursor) -> Byte raise ReprError {
+  let off = self.next_off_pow2(1, 0)
+  self.slice.raw_byte(off)
+}
+
+///|
+#inline
+fn ReadCursor::restore_pos(self : ReadCursor, pos : Int32) -> Unit {
+  self.pos = pos
+}
+
+///|
+#inline
+pub fn ReadCursor::bool(self : ReadCursor) -> Bool raise ReprError {
+  let saved = self.pos
+  errdefer self.restore_pos(saved)
+  let off = self.next_off_pow2(1, 0)
+  self.slice.bool_unchecked(off)
+}
+
+///|
+#inline
+pub fn ReadCursor::c_bool(self : ReadCursor) -> Bool raise ReprError {
+  let off = self.next_off_pow2(1, 0)
+  self.slice.raw_byte(off) != b'\x00'
+}
+
+///|
+pub fn ReadCursor::bytes(
+  self : ReadCursor,
+  len : Int32,
+) -> Bytes raise ReprError {
+  if len < 0 {
+    raise_invalid_len(len)
+  }
+  let off = self.next_off(len, 1)
+  self.slice.bytes_unchecked(off, len)
+}
+
+///|
+pub fn[T : Fixed] ReadCursor::fixed(self : ReadCursor) -> T raise ReprError {
+  let saved = self.pos
+  errdefer self.restore_pos(saved)
+  let l = T::layout()
+  let off = self.next_off(l.size, l.align)
+  T::decode_fixed(self.slice.sub(off, l.size))
+}
+
+///|
+pub fn[T : Fixed] ReadCursor::array(
+  self : ReadCursor,
+  count : Int32,
+) -> Array[T] raise ReprError {
+  if count < 0 {
+    raise_invalid_len(count)
+  }
+  let l = T::layout()
+  if count == 0 {
+    if self.aligned {
+      let aligned_pos = align_up(self.pos, l.align)
+      self.slice.check(aligned_pos, 0)
+      self.pos = aligned_pos
+    }
+    return []
+  }
+  let base_off = if self.aligned {
+    align_up(self.pos, l.align)
+  } else {
+    self.pos
+  }
+  let #(stride~, total~) = checked_array_span(l, count, self.aligned)
+  self.slice.check(base_off, total)
+  let out : Array[T] = Array(capacity=count.min(1024))
+  for i in 0..<count {
+    let elem_off = base_off + i * stride
+    out.push(T::decode_fixed(self.slice.sub(elem_off, l.size)))
+  }
+  self.pos = base_off + total
+  out
+}
+
+///|
+/// Sequential writer over a `WriteSlice` with optional C ABI alignment and
+/// deterministic zero-padding. Performs a single bounds check per field.
+struct WriteCursor {
+  slice : WriteSlice
+  aligned : Bool
+  mut pos : Int32
+}
+
+///|
+#inline
+pub fn WriteCursor::position(self : WriteCursor) -> Int32 {
+  self.pos
+}
+
+///|
+#inline
+pub fn WriteCursor::remaining(self : WriteCursor) -> Int32 {
+  self.slice.len - self.pos
+}
+
+///|
+#inline
+fn WriteCursor::next_off_pow2(
+  self : WriteCursor,
+  size : Int32,
+  align_mask : Int32,
+) -> Int32 raise ReprError {
+  let step = cursor_step_pow2(
+    self.pos,
+    self.slice.len,
+    self.aligned,
+    size,
+    align_mask,
+  )
+  if step.pad > 0 {
+    self.slice.zero_range_unchecked(self.pos, step.pad)
+  }
+  self.pos = step.next_pos
+  step.offset
+}
+
+///|
+fn WriteCursor::next_off(
+  self : WriteCursor,
+  size : Int32,
+  align : Int32,
+) -> Int32 raise ReprError {
+  let off = if self.aligned { align_up(self.pos, align) } else { self.pos }
+  self.slice.check(off, size)
+  if off > self.pos {
+    self.slice.zero_range_unchecked(self.pos, off - self.pos)
+  }
+  self.pos = off + size
+  off
+}
+
+///|
+/// Zeroes all remaining trailing padding bytes up to `slice.length()`.
+#inline
+pub fn WriteCursor::finish_pad(self : WriteCursor) -> Unit {
+  if self.pos < self.slice.len {
+    self.slice.zero_range_unchecked(self.pos, self.slice.len - self.pos)
+    self.pos = self.slice.len
+  }
+}
+
+///|
+#inline
+pub fn WriteCursor::u8(self : WriteCursor, v : Byte) -> Unit raise ReprError {
+  let off = self.next_off_pow2(1, 0)
+  self.slice.data.unsafe_set(self.slice.base + off, v)
+}
+
+///|
+#inline
+pub fn WriteCursor::bool(self : WriteCursor, v : Bool) -> Unit raise ReprError {
+  self.u8(if v { b'\x01' } else { b'\x00' })
+}
+
+///|
+pub fn WriteCursor::bytes(
+  self : WriteCursor,
+  src : BytesView,
+) -> Unit raise ReprError {
+  let off = self.next_off(src.length(), 1)
+  self.slice.bytes_unchecked(off, src)
+}
+
+///|
+#inline
+fn WriteCursor::restore_pos(self : WriteCursor, pos : Int32) -> Unit {
+  self.pos = pos
+}
+
+///|
+pub fn[T : Fixed] WriteCursor::fixed(
+  self : WriteCursor,
+  value : T,
+) -> Unit raise ReprError {
+  let saved = self.pos
+  errdefer self.restore_pos(saved)
+  let l = T::layout()
+  let off = self.next_off(l.size, l.align)
+  T::encode_fixed(value, self.slice.sub(off, l.size))
+}
+
+///|
+pub fn[T : Fixed] WriteCursor::array(
+  self : WriteCursor,
+  values : ArrayView[T],
+) -> Unit raise ReprError {
+  let count = values.length()
+  let l = T::layout()
+  if count == 0 {
+    if self.aligned {
+      let aligned_pos = align_up(self.pos, l.align)
+      self.slice.check(aligned_pos, 0)
+      if aligned_pos > self.pos {
+        self.slice.zero_range_unchecked(self.pos, aligned_pos - self.pos)
+      }
+      self.pos = aligned_pos
+    }
+    return
+  }
+  let base_off = if self.aligned {
+    align_up(self.pos, l.align)
+  } else {
+    self.pos
+  }
+  let #(stride~, total~) = checked_array_span(l, count, self.aligned)
+  self.slice.check(base_off, total)
+  if base_off > self.pos {
+    self.slice.zero_range_unchecked(self.pos, base_off - self.pos)
+  }
+  self.slice.encode_strided_elems(base_off, l.size, stride, values)
+  self.pos = base_off + total
+}
+
+// Multi-byte little-endian and big-endian `ReadCursor` / `WriteCursor` scalar
+// codecs generated at compile time by `repr/internal/macros`.
+const CursorEndianCodecs = @repr_gen.cursor_endian_codecs! {}
+
+///|
+/// Reusable heap scratch buffer for zero-allocation hot-loop `Fixed` encoding
+/// and decoding against external sources such as `mmap` or shared memory.
+struct Scratch {
+  mut buf : FixedArray[Byte]
+}
+
+///|
+pub fn Scratch::new(capacity~ : Int32 = 256) -> Scratch {
+  let cap = if capacity > 0 { capacity } else { 0 }
+  { buf: FixedArray::make(cap, b'\x00'), }
+}
+
+///|
+/// Ensures the internal buffer holds at least `size` bytes and returns it.
+#inline
+pub fn Scratch::prepare(
+  self : Scratch,
+  size : Int32,
+) -> FixedArray[Byte] raise ReprError {
+  if size < 0 {
+    raise_invalid_len(size)
+  }
+  if self.buf.length() < size {
+    self.grow(size)
+  }
+  self.buf
+}
+
+///|
+#inline(never)
+fn Scratch::grow(self : Scratch, size : Int32) -> Unit {
+  let mut new_cap = self.buf.length().to_int64()
+  if new_cap < 64L {
+    new_cap = 64L
+  }
+  let need = size.to_int64()
+  while new_cap < need {
+    new_cap = new_cap * 2L
+  }
+  if new_cap > 0x7FFF_FFFFL {
+    new_cap = need
+  }
+  self.buf = FixedArray::make(new_cap.to_int(), b'\x00')
+}
+
+///|
+/// Fills the scratch buffer with `T::layout().size()` bytes using `fill` and
+/// decodes `T` directly from it with zero per-call heap allocation.
+pub fn[T : Fixed] Scratch::decode_from(
+  self : Scratch,
+  fill : (FixedArray[Byte], Int32) -> Unit raise,
+) -> T raise {
+  let size = T::layout().size
+  let buf = self.prepare(size)
+  if size > 0 {
+    fill(buf, size)
+  }
+  T::decode_fixed(ReadSlice::from_array(buf, length=size))
+}
+
+///|
+/// Encodes `value` into the scratch buffer and invokes `flush(buf, size)`.
+pub fn[T : Fixed] Scratch::encode_into(
+  self : Scratch,
+  value : T,
+  flush : (FixedArray[Byte], Int32) -> Unit raise,
+) -> Unit raise {
+  let size = T::layout().size
+  let buf = self.prepare(size)
+  T::encode_fixed(value, WriteSlice::from_array(buf, length=size))
+  if size > 0 {
+    flush(buf, size)
+  }
+}
+
+///|
+/// Fills `count` contiguous `T` records (aligned stride `align_up(size, align)`)
+/// in one bulk call and decodes them directly from the reusable scratch buffer.
+pub fn[T : Fixed] Scratch::decode_array_from(
+  self : Scratch,
+  count : Int32,
+  fill : (FixedArray[Byte], Int32) -> Unit raise,
+) -> Array[T] raise {
+  if count < 0 {
+    raise_invalid_len(count)
+  }
+  if count == 0 {
+    return []
+  }
+  let l = T::layout()
+  let #(stride~, total~) = checked_array_span(l, count, true)
+  let buf = self.prepare(total)
+  if total > 0 {
+    fill(buf, total)
+  }
+  let out : Array[T] = Array(capacity=count.min(1024))
+  let base_bytes = buf.unsafe_reinterpret_as_bytes()
+  for i in 0..<count {
+    out.push(
+      T::decode_fixed({ data: base_bytes, base: i * stride, len: l.size, }),
+    )
+  }
+  out
+}
+
+///|
+/// Encodes `values` into the reusable scratch buffer as contiguous C-aligned
+/// records and passes `(buf, total_bytes)` to `flush`.
+pub fn[T : Fixed] Scratch::encode_array_into(
+  self : Scratch,
+  values : ArrayView[T],
+  flush : (FixedArray[Byte], Int32) -> Unit raise,
+) -> Unit raise {
+  let count = values.length()
+  if count == 0 {
+    return
+  }
+  let l = T::layout()
+  let #(stride~, total~) = checked_array_span(l, count, true)
+  let buf = self.prepare(total)
+  let ws = WriteSlice::from_array(buf, length=total)
+  ws.encode_strided_elems(0, l.size, stride, values)
+  flush(buf, total)
+}

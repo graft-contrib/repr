@@ -1,0 +1,932 @@
+///|
+pub const DEFAULT_MAX_DEPTH : Int32 = 64
+
+///|
+pub const DEFAULT_MAX_BYTES : Int32 = 16 * 1024 * 1024
+
+///|
+pub const DEFAULT_MAX_ELEMENTS : Int32 = 1_000_000
+
+///|
+#inline(never)
+fn raise_eof(need : Int32, remaining : Int32) -> Unit raise ReprError {
+  raise UnexpectedEof(need~, remaining~)
+}
+
+///|
+#inline(never)
+fn raise_limit(kind : LimitKind) -> Unit raise ReprError {
+  raise LimitExceeded(kind)
+}
+
+///|
+#inline(never)
+fn raise_invalid_utf8() -> Unit raise ReprError {
+  raise InvalidUtf8
+}
+
+///|
+/// Budget limits enforced during `Wire` decoding to defend against DoS payloads.
+///
+/// - `max_depth`: maximum nesting depth across tuples, options, results, and sequences.
+/// - `max_bytes`: cumulative variable-length `Bytes` / `String` allocation budget.
+/// - `max_elements`: cumulative element count across all nested `Array` / `FixedArray` values.
+/// - `max_zero_sized`: maximum allowed elements decoded with zero byte progress (`0` blocks ZST bombs).
+#valtype
+#derive(Eq, Debug)
+pub struct DecodeLimits {
+  max_depth : Int32
+  max_bytes : Int32
+  max_elements : Int32
+  max_zero_sized : Int32
+}
+
+///|
+pub extend DecodeLimits with Eq::{equal}
+
+///|
+pub impl Default for DecodeLimits with fn default() {
+  DecodeLimits::default()
+}
+
+///|
+/// Default balanced decode limits (depth 64, 16 MiB, 1M elements, 0 ZST items).
+pub fn DecodeLimits::default() -> DecodeLimits {
+  {
+    max_depth: DEFAULT_MAX_DEPTH,
+    max_bytes: DEFAULT_MAX_BYTES,
+    max_elements: DEFAULT_MAX_ELEMENTS,
+    max_zero_sized: 0,
+  }
+}
+
+///|
+/// Strict decode limits suitable for untrusted network or disk inputs.
+pub fn DecodeLimits::untrusted() -> DecodeLimits {
+  {
+    max_depth: 32,
+    max_bytes: 1024 * 1024,
+    max_elements: 65536,
+    max_zero_sized: 0,
+  }
+}
+
+///|
+/// Creates validated custom `DecodeLimits`.
+pub fn DecodeLimits::new(
+  max_depth~ : Int32 = DEFAULT_MAX_DEPTH,
+  max_bytes~ : Int32 = DEFAULT_MAX_BYTES,
+  max_elements~ : Int32 = DEFAULT_MAX_ELEMENTS,
+  max_zero_sized~ : Int32 = 0,
+) -> DecodeLimits raise ReprError {
+  guard max_depth >= 0 else { raise InvalidLength(max_depth) }
+  guard max_bytes >= 0 else { raise InvalidLength(max_bytes) }
+  guard max_elements >= 0 else { raise InvalidLength(max_elements) }
+  guard max_zero_sized >= 0 else { raise InvalidLength(max_zero_sized) }
+  { max_depth, max_bytes, max_elements, max_zero_sized, }
+}
+
+///|
+/// Growable binary stream encoder for variable-length `Wire` codecs.
+struct StreamWriter {
+  mut data : FixedArray[Byte]
+  mut len : Int32
+  max_depth : Int32
+  max_bytes : Int32
+  mut depth : Int32
+}
+
+///|
+/// Creates a growable `StreamWriter`. Negative `capacity`, `max_depth`, or
+/// `max_bytes` values are clamped to `0`.
+pub fn StreamWriter::new(
+  capacity~ : Int32 = 64,
+  max_depth~ : Int32 = DEFAULT_MAX_DEPTH,
+  max_bytes~ : Int32 = DEFAULT_MAX_BYTES,
+) -> StreamWriter {
+  let cap = if capacity > 0 { capacity } else { 0 }
+  let md = if max_depth >= 0 { max_depth } else { 0 }
+  let mb = if max_bytes >= 0 { max_bytes } else { 0 }
+  {
+    data: FixedArray::make(cap, b'\x00'),
+    len: 0,
+    max_depth: md,
+    max_bytes: mb,
+    depth: 0,
+  }
+}
+
+///|
+/// Resets the writer length and nesting depth while retaining its allocated buffer.
+#inline
+pub fn StreamWriter::reset(self : StreamWriter) -> Unit {
+  self.len = 0
+  self.depth = 0
+}
+
+///|
+#inline
+pub fn StreamWriter::length(self : StreamWriter) -> Int32 {
+  self.len
+}
+
+///|
+/// Returns a zero-copy `BytesView` over `[0, self.length())` of the writer's
+/// internal buffer.
+///
+/// Aliasing contract: the returned view shares storage with `self` and becomes
+/// invalidated on the next `write_*` or `reset()` call. Prefer `with_bytes_view`
+/// or `to_bytes()` when escaping the current expression.
+#inline
+pub fn StreamWriter::as_bytes_view(self : StreamWriter) -> BytesView {
+  self.data.unsafe_reinterpret_as_bytes()[0:self.len]
+}
+
+///|
+/// Passes a scoped zero-copy `BytesView` of written bytes to `f`.
+/// Do not store the view beyond the callback return.
+pub fn[R] StreamWriter::with_bytes_view(
+  self : StreamWriter,
+  f : (BytesView) -> R raise?,
+) -> R raise? {
+  f(self.data.unsafe_reinterpret_as_bytes()[0:self.len])
+}
+
+///|
+/// Copies written bytes into an independent immutable `Bytes`.
+pub fn StreamWriter::to_bytes(self : StreamWriter) -> Bytes {
+  if self.len == 0 {
+    return b""
+  }
+  let out = FixedArray::make(self.len, b'\x00')
+  out.unsafe_blit(0, self.data, 0, self.len)
+  out.unsafe_reinterpret_as_bytes()
+}
+
+///|
+/// Consumes a freshly created writer into `Bytes`, skipping the copy on exact fill.
+fn StreamWriter::into_bytes(self : StreamWriter) -> Bytes {
+  if self.len == 0 {
+    return b""
+  }
+  if self.len == self.data.length() {
+    self.data.unsafe_reinterpret_as_bytes()
+  } else {
+    self.to_bytes()
+  }
+}
+
+///|
+#inline(never)
+fn StreamWriter::grow(self : StreamWriter, required : Int32) -> Unit {
+  let cur = self.data.length().to_int64()
+  let mut space = if cur < 8L { 8L } else { cur }
+  let req = required.to_int64()
+  while space < req {
+    let next = space * 2L
+    if next > self.max_bytes.to_int64() {
+      space = self.max_bytes.to_int64()
+      break
+    }
+    space = next
+  }
+  if space > 0x7FFF_FFFFL {
+    space = req
+  }
+  let new_data = FixedArray::make(space.to_int(), b'\x00')
+  if self.len > 0 {
+    new_data.unsafe_blit(0, self.data, 0, self.len)
+  }
+  self.data = new_data
+}
+
+///|
+#inline
+fn StreamWriter::ensure(
+  self : StreamWriter,
+  add : Int32,
+) -> Int32 raise ReprError {
+  if add < 0 {
+    raise_invalid_len(add)
+  }
+  if add > self.max_bytes - self.len {
+    raise_limit(.MaxBytes)
+  }
+  if add > self.data.length() - self.len {
+    self.grow(self.len + add)
+  }
+  self.len
+}
+
+///|
+#inline
+pub fn StreamWriter::enter_depth(self : StreamWriter) -> Unit raise ReprError {
+  if self.depth >= self.max_depth {
+    raise_limit(.MaxDepth)
+  }
+  self.depth += 1
+}
+
+///|
+#inline
+pub fn StreamWriter::leave_depth(self : StreamWriter) -> Unit {
+  if self.depth > 0 {
+    self.depth -= 1
+  }
+}
+
+///|
+#inline
+pub fn StreamWriter::write_u8(
+  self : StreamWriter,
+  v : Byte,
+) -> Unit raise ReprError {
+  let p = self.ensure(1)
+  self.data.unsafe_set(p, v)
+  self.len = p + 1
+}
+
+///|
+#inline
+pub fn StreamWriter::write_bool(
+  self : StreamWriter,
+  v : Bool,
+) -> Unit raise ReprError {
+  self.write_u8(if v { b'\x01' } else { b'\x00' })
+}
+
+///|
+fn StreamWriter::write_leb128_u32(
+  self : StreamWriter,
+  val : UInt32,
+) -> Unit raise ReprError {
+  let mut v = val
+  while v >= 0x80U {
+    self.write_u8(((v & 0x7FU) | 0x80U).to_byte())
+    v = v >> 7
+  }
+  self.write_u8(v.to_byte())
+}
+
+///|
+fn StreamWriter::write_leb128_u64(
+  self : StreamWriter,
+  val : UInt64,
+) -> Unit raise ReprError {
+  let mut v = val
+  while v >= 0x80UL {
+    self.write_u8(((v & 0x7FUL) | 0x80UL).to_byte())
+    v = v >> 7
+  }
+  self.write_u8(v.to_byte())
+}
+
+///|
+/// Encodes a `UInt32` using canonical unsigned LEB128 (1..5 bytes).
+pub fn StreamWriter::write_var_u32(
+  self : StreamWriter,
+  val : UInt32,
+) -> Unit raise ReprError {
+  self.write_leb128_u32(val)
+}
+
+///|
+/// Encodes a `UInt64` using canonical unsigned LEB128 (1..10 bytes).
+pub fn StreamWriter::write_var_u64(
+  self : StreamWriter,
+  val : UInt64,
+) -> Unit raise ReprError {
+  self.write_leb128_u64(val)
+}
+
+///|
+/// Encodes a signed `Int32` using ZigZag + unsigned LEB128.
+pub fn StreamWriter::write_var_i32(
+  self : StreamWriter,
+  val : Int32,
+) -> Unit raise ReprError {
+  let zz = ((val << 1) ^ (val >> 31)).reinterpret_as_uint()
+  self.write_leb128_u32(zz)
+}
+
+///|
+/// Encodes a signed `Int64` using ZigZag + unsigned LEB128.
+pub fn StreamWriter::write_var_i64(
+  self : StreamWriter,
+  val : Int64,
+) -> Unit raise ReprError {
+  let zz = ((val << 1) ^ (val >> 63)).reinterpret_as_uint64()
+  self.write_leb128_u64(zz)
+}
+
+///|
+#inline
+fn StreamWriter::restore_len(self : StreamWriter, len : Int32) -> Unit {
+  self.len = len
+}
+
+///|
+#inline
+fn StreamWriter::restore_mark(
+  self : StreamWriter,
+  mark : #(len : Int32, depth : Int32),
+) -> Unit {
+  self.len = mark.len
+  self.depth = mark.depth
+}
+
+///|
+/// Encodes raw unprefixed UTF-8 bytes of `s` (rejecting lone surrogates).
+pub fn StreamWriter::write_utf8(
+  self : StreamWriter,
+  s : String,
+) -> Unit raise ReprError {
+  let slen = s.length()
+  let start_len = self.len
+  errdefer self.restore_len(start_len)
+  let mut i = 0
+  while i < slen {
+    let unit = s.unsafe_get(i)
+    let code = unit.to_int()
+    if code < 0x80 {
+      self.write_u8(code.to_byte())
+    } else if code < 0x800 {
+      let p = self.ensure(2)
+      self.data.unsafe_set(p, (0xC0 | (code >> 6)).to_byte())
+      self.data.unsafe_set(p + 1, (0x80 | (code & 0x3F)).to_byte())
+      self.len = p + 2
+    } else if unit.is_leading_surrogate() {
+      if i + 1 >= slen || !s.unsafe_get(i + 1).is_trailing_surrogate() {
+        raise_invalid_utf8()
+      }
+      let next = s.unsafe_get(i + 1).to_int()
+      let cp = 0x10000 + (((code - 0xD800) << 10) | (next - 0xDC00))
+      let p = self.ensure(4)
+      self.data.unsafe_set(p, (0xF0 | (cp >> 18)).to_byte())
+      self.data.unsafe_set(p + 1, (0x80 | ((cp >> 12) & 0x3F)).to_byte())
+      self.data.unsafe_set(p + 2, (0x80 | ((cp >> 6) & 0x3F)).to_byte())
+      self.data.unsafe_set(p + 3, (0x80 | (cp & 0x3F)).to_byte())
+      self.len = p + 4
+      i += 1
+    } else if unit.is_trailing_surrogate() {
+      raise_invalid_utf8()
+    } else {
+      let p = self.ensure(3)
+      self.data.unsafe_set(p, (0xE0 | (code >> 12)).to_byte())
+      self.data.unsafe_set(p + 1, (0x80 | ((code >> 6) & 0x3F)).to_byte())
+      self.data.unsafe_set(p + 2, (0x80 | (code & 0x3F)).to_byte())
+      self.len = p + 3
+    }
+    i += 1
+  }
+}
+
+///|
+/// Encodes a `Fixed` value directly into the stream writer.
+pub fn[T : Fixed] StreamWriter::write_fixed(
+  self : StreamWriter,
+  value : T,
+) -> Unit raise ReprError {
+  let size = T::layout().size()
+  let p = self.ensure(size)
+  let ws = WriteSlice::from_array(self.data, offset=p, length=size)
+  T::encode_fixed(value, ws)
+  self.len = p + size
+}
+
+///|
+/// Writes a 4-byte LE length-prefixed frame, backpatching the length after `f`.
+/// Rolls back `self.length()` if `f` raises.
+pub fn StreamWriter::write_framed(
+  self : StreamWriter,
+  f : (StreamWriter) -> Unit raise ReprError,
+) -> Unit raise ReprError {
+  let mark : #(len : Int32, depth : Int32) = #(
+    len = self.len,
+    depth = self.depth,
+  )
+  self.write_u32_le(0U)
+  let body_start = self.len
+  {
+    errdefer self.restore_mark(mark)
+    f(self)
+  }
+  let body_len = self.len - body_start
+  self.data.unsafe_write_uint32_le(mark.len, body_len.reinterpret_as_uint())
+}
+
+///|
+#inline
+pub fn StreamWriter::write_raw_bytes(
+  self : StreamWriter,
+  bytes : BytesView,
+) -> Unit raise ReprError {
+  let n = bytes.length()
+  let p = self.ensure(n)
+  if n > 0 {
+    self.data.blit_from_bytes(p, bytes.data(), bytes.start_offset(), n)
+    self.len = p + n
+  }
+}
+
+///|
+/// Encodes a length-prefixed UTF-8 string directly into the writer's backing
+/// buffer with zero temporary `Bytes` allocation. Uses a single-pass optimistic
+/// ASCII fast path and strictly rejects lone UTF-16 surrogates with
+/// `ReprError::InvalidUtf8`.
+fn StreamWriter::write_len_prefixed_utf8(
+  self : StreamWriter,
+  s : String,
+) -> Unit raise ReprError {
+  let slen = s.length()
+  let rem_budget = (self.max_bytes - self.len).to_int64()
+  if 4L + slen.to_int64() > rem_budget {
+    raise_limit(.MaxBytes)
+  }
+  let p = self.ensure(4 + slen)
+  let dst = self.data
+  let wpos = p + 4
+  for i in 0..<slen {
+    let code = s.unsafe_get(i).to_int()
+    if code < 0x80 {
+      dst.unsafe_set(wpos + i, code.to_byte())
+    } else {
+      return self.write_len_prefixed_utf8_slow(s, p, i)
+    }
+  }
+  dst.unsafe_write_uint32_le(p, slen.reinterpret_as_uint())
+  self.len = wpos + slen
+}
+
+///|
+#inline(never)
+fn StreamWriter::write_len_prefixed_utf8_slow(
+  self : StreamWriter,
+  s : String,
+  p : Int32,
+  ascii_prefix : Int32,
+) -> Unit raise ReprError {
+  let slen = s.length()
+  let mut utf8_len = ascii_prefix.to_int64()
+  let mut i = ascii_prefix
+  while i < slen {
+    let unit = s.unsafe_get(i)
+    let code = unit.to_int()
+    if code < 0x80 {
+      utf8_len += 1L
+      i += 1
+    } else if code < 0x800 {
+      utf8_len += 2L
+      i += 1
+    } else if unit.is_leading_surrogate() {
+      if i + 1 >= slen || !s.unsafe_get(i + 1).is_trailing_surrogate() {
+        raise_invalid_utf8()
+      }
+      utf8_len += 4L
+      i += 2
+    } else if unit.is_trailing_surrogate() {
+      raise_invalid_utf8()
+    } else {
+      utf8_len += 3L
+      i += 1
+    }
+  }
+  let rem_budget = (self.max_bytes - p).to_int64()
+  if 4L + utf8_len > rem_budget {
+    raise_limit(.MaxBytes)
+  }
+  let byte_len = utf8_len.to_int()
+  let total = 4 + byte_len
+  let wp = self.ensure(total)
+  let dst = self.data
+  dst.unsafe_write_uint32_le(wp, byte_len.reinterpret_as_uint())
+  let mut wpos = wp + 4 + ascii_prefix
+  let mut k = ascii_prefix
+  while k < slen {
+    let unit = s.unsafe_get(k)
+    let code = unit.to_int()
+    if code < 0x80 {
+      dst.unsafe_set(wpos, code.to_byte())
+      wpos += 1
+      k += 1
+    } else if code < 0x800 {
+      dst.unsafe_set(wpos, (0xC0 | (code >> 6)).to_byte())
+      dst.unsafe_set(wpos + 1, (0x80 | (code & 0x3F)).to_byte())
+      wpos += 2
+      k += 1
+    } else if unit.is_leading_surrogate() {
+      let trail = s.unsafe_get(k + 1).to_int()
+      let scalar = ((code - 0xD800) << 10) + (trail - 0xDC00) + 0x10000
+      dst.unsafe_set(wpos, (0xF0 | (scalar >> 18)).to_byte())
+      dst.unsafe_set(wpos + 1, (0x80 | ((scalar >> 12) & 0x3F)).to_byte())
+      dst.unsafe_set(wpos + 2, (0x80 | ((scalar >> 6) & 0x3F)).to_byte())
+      dst.unsafe_set(wpos + 3, (0x80 | (scalar & 0x3F)).to_byte())
+      wpos += 4
+      k += 2
+    } else {
+      dst.unsafe_set(wpos, (0xE0 | (code >> 12)).to_byte())
+      dst.unsafe_set(wpos + 1, (0x80 | ((code >> 6) & 0x3F)).to_byte())
+      dst.unsafe_set(wpos + 2, (0x80 | (code & 0x3F)).to_byte())
+      wpos += 3
+      k += 1
+    }
+  }
+  self.len = wp + total
+}
+
+///|
+/// Bounds- and budget-checked binary stream decoder for variable-length `Wire` codecs.
+struct StreamReader {
+  data : Bytes
+  start : Int32
+  end : Int32
+  mut pos : Int32
+  limits : DecodeLimits
+  mut depth : Int32
+  mut elements_read : Int32
+  mut bytes_allocated : Int32
+  mut zero_sized_read : Int32
+}
+
+///|
+pub fn StreamReader::from_bytes(
+  bytes : Bytes,
+  limits~ : DecodeLimits = DecodeLimits::default(),
+) -> StreamReader {
+  {
+    data: bytes,
+    start: 0,
+    end: bytes.length(),
+    pos: 0,
+    limits,
+    depth: 0,
+    elements_read: 0,
+    bytes_allocated: 0,
+    zero_sized_read: 0,
+  }
+}
+
+///|
+pub fn StreamReader::from_view(
+  view : BytesView,
+  limits~ : DecodeLimits = DecodeLimits::default(),
+) -> StreamReader {
+  let start = view.start_offset()
+  {
+    data: view.data(),
+    start,
+    end: start + view.length(),
+    pos: start,
+    limits,
+    depth: 0,
+    elements_read: 0,
+    bytes_allocated: 0,
+    zero_sized_read: 0,
+  }
+}
+
+///|
+#inline
+pub fn StreamReader::position(self : StreamReader) -> Int32 {
+  self.pos - self.start
+}
+
+///|
+#inline
+pub fn StreamReader::remaining(self : StreamReader) -> Int32 {
+  self.end - self.pos
+}
+
+///|
+#inline
+fn StreamReader::require(
+  self : StreamReader,
+  need : Int32,
+) -> Int32 raise ReprError {
+  let rem = self.end - self.pos
+  if need < 0 {
+    raise_invalid_len(need)
+  }
+  if rem < need {
+    raise_eof(need, rem)
+  }
+  self.pos
+}
+
+///|
+#inline
+fn StreamReader::require_pos(
+  self : StreamReader,
+  need : Int32,
+) -> Int32 raise ReprError {
+  let rem = self.end - self.pos
+  if rem < need {
+    raise_eof(need, rem)
+  }
+  self.pos
+}
+
+///|
+#inline
+pub fn StreamReader::enter_depth(self : StreamReader) -> Unit raise ReprError {
+  if self.depth >= self.limits.max_depth {
+    raise_limit(.MaxDepth)
+  }
+  self.depth += 1
+}
+
+///|
+#inline
+pub fn StreamReader::leave_depth(self : StreamReader) -> Unit {
+  if self.depth > 0 {
+    self.depth -= 1
+  }
+}
+
+///|
+#inline
+pub fn StreamReader::consume_element(
+  self : StreamReader,
+) -> Unit raise ReprError {
+  if self.elements_read >= self.limits.max_elements {
+    raise_limit(.MaxElements)
+  }
+  self.elements_read += 1
+}
+
+///|
+#inline
+pub fn StreamReader::consume_zero_sized(
+  self : StreamReader,
+) -> Unit raise ReprError {
+  if self.zero_sized_read >= self.limits.max_zero_sized {
+    raise_limit(.ZeroSizedSeq)
+  }
+  self.zero_sized_read += 1
+}
+
+///|
+#inline
+pub fn StreamReader::consume_bytes(
+  self : StreamReader,
+  n : Int32,
+) -> Unit raise ReprError {
+  if n < 0 {
+    raise_invalid_len(n)
+  }
+  if n > self.limits.max_bytes - self.bytes_allocated {
+    raise_limit(.MaxBytes)
+  }
+  self.bytes_allocated += n
+}
+
+///|
+#inline
+pub fn StreamReader::read_u8(self : StreamReader) -> Byte raise ReprError {
+  let p = self.require_pos(1)
+  self.pos = p + 1
+  self.data.unsafe_get(p)
+}
+
+///|
+/// Returns a zero-copy `BytesView` over the next `len` bytes and advances `pos`.
+#inline
+pub fn StreamReader::read_bytes_view(
+  self : StreamReader,
+  len : Int32,
+) -> BytesView raise ReprError {
+  let p = self.require(len)
+  self.pos = p + len
+  self.data[p:p + len]
+}
+
+///|
+/// Copies the next `len` bytes into a new `Bytes` after checking `max_bytes`.
+pub fn StreamReader::read_raw_bytes(
+  self : StreamReader,
+  len : Int32,
+) -> Bytes raise ReprError {
+  let p = self.require(len)
+  self.consume_bytes(len)
+  self.pos = p + len
+  if len == 0 {
+    return b""
+  }
+  let dst = FixedArray::make(len, b'\x00')
+  dst.blit_from_bytes(0, self.data, p, len)
+  dst.unsafe_reinterpret_as_bytes()
+}
+
+///|
+/// Advances the reader by `n` bytes.
+pub fn StreamReader::skip(
+  self : StreamReader,
+  n : Int32,
+) -> Unit raise ReprError {
+  let p = self.require(n)
+  self.pos = p + n
+}
+
+///|
+/// Peeks at the next byte without advancing `position()`, returning `None` at EOF.
+#inline
+pub fn StreamReader::peek_u8(self : StreamReader) -> Byte? {
+  if self.pos < self.end {
+    Some(self.data.unsafe_get(self.pos))
+  } else {
+    None
+  }
+}
+
+///|
+#inline
+pub fn StreamReader::read_bool(self : StreamReader) -> Bool raise ReprError {
+  let saved = self.pos
+  let b = self.read_u8()
+  match b {
+    b'\x00' => false
+    b'\x01' => true
+    _ => {
+      self.pos = saved
+      raise_invalid_bool(b)
+    }
+  }
+}
+
+///|
+/// Decodes a canonical unsigned LEB128 `UInt32` (1..5 bytes, rejecting overflow).
+pub fn StreamReader::read_var_u32(
+  self : StreamReader,
+) -> UInt32 raise ReprError {
+  let saved = self.pos
+  let mut result = 0U
+  let mut shift = 0
+  for i in 0..<5 {
+    if self.pos >= self.end {
+      self.pos = saved
+      raise_eof(1, 0)
+    }
+    let b = self.data.unsafe_get(self.pos).to_uint()
+    self.pos += 1
+    if i == 4 && b > 0x0FU {
+      self.pos = saved
+      raise_overflow()
+    }
+    if i > 0 && b == 0U {
+      self.pos = saved
+      raise_overflow()
+    }
+    result = result | ((b & 0x7FU) << shift)
+    if (b & 0x80U) == 0U {
+      return result
+    }
+    shift += 7
+  }
+  self.pos = saved
+  raise Overflow
+}
+
+///|
+/// Decodes a canonical unsigned LEB128 `UInt64` (1..10 bytes, rejecting overflow).
+pub fn StreamReader::read_var_u64(
+  self : StreamReader,
+) -> UInt64 raise ReprError {
+  let saved = self.pos
+  let mut result = 0UL
+  let mut shift = 0
+  for i in 0..<10 {
+    if self.pos >= self.end {
+      self.pos = saved
+      raise_eof(1, 0)
+    }
+    let b = self.data.unsafe_get(self.pos).to_uint64()
+    self.pos += 1
+    if i == 9 && b > 0x01UL {
+      self.pos = saved
+      raise_overflow()
+    }
+    if i > 0 && b == 0UL {
+      self.pos = saved
+      raise_overflow()
+    }
+    result = result | ((b & 0x7FUL) << shift)
+    if (b & 0x80UL) == 0UL {
+      return result
+    }
+    shift += 7
+  }
+  self.pos = saved
+  raise Overflow
+}
+
+///|
+/// Decodes a ZigZag + LEB128 signed `Int32`.
+pub fn StreamReader::read_var_i32(
+  self : StreamReader,
+) -> Int32 raise ReprError {
+  let zz = self.read_var_u32()
+  (zz >> 1).reinterpret_as_int() ^ -(zz & 1U).reinterpret_as_int()
+}
+
+///|
+/// Decodes a ZigZag + LEB128 signed `Int64`.
+pub fn StreamReader::read_var_i64(
+  self : StreamReader,
+) -> Int64 raise ReprError {
+  let zz = self.read_var_u64()
+  (zz >> 1).reinterpret_as_int64() ^ -(zz & 1UL).reinterpret_as_int64()
+}
+
+///|
+/// Decodes `len` raw unprefixed UTF-8 bytes atomically (restoring cursor on error).
+pub fn StreamReader::read_utf8(
+  self : StreamReader,
+  len : Int32,
+) -> String raise ReprError {
+  let mark : #(pos : Int32, bytes_allocated : Int32) = #(
+    pos = self.pos,
+    bytes_allocated = self.bytes_allocated,
+  )
+  let p = self.require(len)
+  self.consume_bytes(len)
+  self.pos = p + len
+  let raw = self.data[p:p + len]
+  @utf8.decode(raw) catch {
+    _ => {
+      self.pos = mark.pos
+      self.bytes_allocated = mark.bytes_allocated
+      raise InvalidUtf8
+    }
+  }
+}
+
+///|
+#inline
+fn StreamReader::restore_pos(self : StreamReader, pos : Int32) -> Unit {
+  self.pos = pos
+}
+
+///|
+/// Decodes a `Fixed` value directly from the stream reader atomically.
+pub fn[T : Fixed] StreamReader::read_fixed(
+  self : StreamReader,
+) -> T raise ReprError {
+  let saved = self.pos
+  errdefer self.restore_pos(saved)
+  let size = T::layout().size()
+  let p = self.require(size)
+  self.pos = p + size
+  let rs = ReadSlice::{ data: self.data, base: p, len: size, }
+  T::decode_fixed(rs)
+}
+
+///|
+/// Creates a bounded child reader over the next `len` bytes inheriting remaining
+/// decode budgets, advancing `self` only if creation succeeds.
+pub fn StreamReader::sub_reader(
+  self : StreamReader,
+  len : Int32,
+) -> StreamReader raise ReprError {
+  let p = self.require(len)
+  self.pos = p + len
+  {
+    data: self.data,
+    start: p,
+    end: p + len,
+    pos: p,
+    limits: self.limits,
+    depth: self.depth,
+    elements_read: self.elements_read,
+    bytes_allocated: self.bytes_allocated,
+    zero_sized_read: self.zero_sized_read,
+  }
+}
+
+///|
+/// Reads a 4-byte LE length-prefixed frame via a bounded sub-reader, verifying
+/// exact frame consumption and propagating budget usage back to `self`.
+pub fn[R] StreamReader::read_framed(
+  self : StreamReader,
+  f : (StreamReader) -> R raise ReprError,
+) -> R raise ReprError {
+  let saved_pos = self.pos
+  errdefer self.restore_pos(saved_pos)
+  let len = self.read_i32_le()
+  if len < 0 {
+    raise_invalid_len(len)
+  }
+  let sub = self.sub_reader(len)
+  let out : R = f(sub)
+  let rem = sub.remaining()
+  if rem != 0 {
+    raise TrailingBytes(rem)
+  }
+  self.elements_read = sub.elements_read
+  self.bytes_allocated = sub.bytes_allocated
+  self.zero_sized_read = sub.zero_sized_read
+  out
+}
+
+// Multi-byte little-endian and big-endian `StreamWriter` / `StreamReader`
+// scalar codecs generated at compile time by `repr/internal/macros`.
+const StreamEndianCodecs = @repr_gen.stream_endian_codecs! {}

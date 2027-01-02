@@ -1,0 +1,32 @@
+// Built-in scalar `Wire` implementations generated at compile time by
+// `repr/internal/macros`.
+const ScalarWire = @repr_gen.scalar_wire! {
+  Byte: u8;
+  Int16: i16_le;
+  UInt16: u16_le;
+  Int32: i32_le;
+  UInt32: u32_le;
+  Int64: i64_le;
+  UInt64: u64_le;
+  Float: f32_le;
+  Double: f64_le;
+}
+
+///|
+/// Compact canonical ULEB128 wrapper for `UInt32` in `Wire` codecs.
+const VarUInt32 = @repr_gen.varint_wire! { UInt32, var_u32 }
+
+///|
+/// Compact canonical ULEB128 wrapper for `UInt64` in `Wire` codecs.
+const VarUInt64 = @repr_gen.varint_wire! { UInt64, var_u64 }
+
+///|
+/// Compact ZigZag + LEB128 wrapper for `Int32` in `Wire` codecs.
+const VarInt32 = @repr_gen.varint_wire! { Int32, var_i32 }
+
+///|
+/// Compact ZigZag + LEB128 wrapper for `Int64` in `Wire` codecs.
+const VarInt64 = @repr_gen.varint_wire! { Int64, var_i64 }
+
+// Depth-guarded `Wire` implementations for 2-tuples through 8-tuples.
+const TupleWire = @repr_gen.tuple_wire! { 2..=8 }

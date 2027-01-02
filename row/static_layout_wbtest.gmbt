@@ -1,0 +1,79 @@
+///|
+#derive(Eq, Debug)
+pub(all) struct StaticNetFrame {
+  magic : @repr.Bytes4
+  port : @repr.Be[UInt16]
+  flags : Byte
+  seq : UInt64
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct StaticTuple(Byte, UInt32, UInt64)
+
+///|
+test "repr/row wb: static Match Types, assertions, and wrapper codecs" {
+  assert_eq(size[StaticNetFrame](), 16)
+  assert_eq(align[StaticNetFrame](), 8)
+  assert_eq(packed_size[StaticNetFrame](), 15)
+  assert_eq(struct_field_offset[StaticNetFrame, "magic"](), 0)
+  assert_eq(struct_field_offset[StaticNetFrame, "port"](), 4)
+  assert_eq(struct_field_offset[StaticNetFrame, "flags"](), 6)
+  assert_eq(struct_field_offset[StaticNetFrame, "seq"](), 8)
+  assert_eq(packed_struct_field_offset[StaticNetFrame, "seq"](), 7)
+  check_size[StaticNetFrame, 16]()
+  check_align[StaticNetFrame, 64]()
+  assert_eq(aligned_stride[StaticNetFrame, 64](), 64)
+
+  let nf : StaticNetFrame = {
+    magic: @repr.Bytes4::from_bytes(b"GRFT"),
+    port: @repr.Be((0x1F90 : UInt16)),
+    flags: b'\x03',
+    seq: 777UL,
+  }
+  let nf_c = encode_c_struct(nf)
+  assert_eq(nf_c.length(), 16)
+  assert_eq(nf_c[4], b'\x1F')
+  assert_eq(nf_c[5], b'\x90')
+  assert_eq(decode_c_struct[StaticNetFrame](nf_c), nf)
+  assert_eq(read_struct_field[StaticNetFrame, "seq"](nf_c), 777UL)
+
+  let nf_p = encode_packed_struct(nf)
+  assert_eq(nf_p.length(), 15)
+  assert_eq(decode_packed_struct[StaticNetFrame](nf_p), nf)
+}
+
+///|
+test "repr/row wb: tuple struct C-ABI, packed, and ByteOrder codecs" {
+  assert_eq(size[StaticTuple](), 16)
+  assert_eq(packed_size[StaticTuple](), 13)
+  assert_eq(align[StaticTuple](), 8)
+  check_size[StaticTuple, 16]()
+  check_align[StaticTuple, 8]()
+
+  let tup = StaticTuple(b'\x0A', 0x0102_0304U, 0x1122_3344_5566_7788UL)
+  let c_bytes = encode_c_struct(tup)
+  assert_eq(c_bytes.length(), 16)
+  assert_eq(decode_c_struct[StaticTuple](c_bytes), tup)
+
+  let p_bytes = encode_packed_struct(tup)
+  assert_eq(p_bytes.length(), 13)
+  assert_eq(decode_packed_struct[StaticTuple](p_bytes), tup)
+
+  let be_bytes = {
+    given _endian : ByteOrder = .Big
+    let raw = encode_endian_c_struct(tup)
+    assert_eq(decode_endian_c_struct[StaticTuple](raw), tup)
+    raw
+  }
+  assert_eq(be_bytes[4], b'\x01')
+  assert_eq(be_bytes[8], b'\x11')
+
+  let le_bytes = {
+    given _endian : ByteOrder = .Little
+    let raw = encode_endian_c_struct(tup)
+    assert_eq(decode_endian_c_struct[StaticTuple](raw), tup)
+    raw
+  }
+  assert_eq(le_bytes, c_bytes)
+}

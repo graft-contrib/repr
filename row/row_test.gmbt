@@ -1,0 +1,387 @@
+///|
+#derive(Eq, Debug)
+pub(all) struct PacketEnvelope {
+  seq : UInt64
+  topic : String
+  flags : Byte
+  ports : Array[UInt16]
+  note : String?
+  checksum : @repr.Be[UInt32]
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct SensorFrame {
+  tag : Byte
+  sample_id : UInt32
+  channel : UInt16
+  timestamp_ns : UInt64
+  valid : Bool
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct CompactPair {
+  kind : Byte
+  value : UInt32
+}
+
+///|
+#derive(Eq, Debug)
+pub(all) struct TupleFrame(Byte, UInt32, UInt16)
+
+///|
+fn corrupt_byte(src : Bytes, idx : Int, val : Byte) -> Bytes {
+  let copy = FixedArray::makei(src.length(), fn(i) { src[i] })
+  copy[idx] = val
+  copy.unsafe_reinterpret_as_bytes()
+}
+
+///|
+test "repr/row: Wire NamedTuple, record struct, and tuple struct roundtrip" {
+  let row : #(
+    id : UInt64,
+    active : Bool,
+    name : String,
+    payload : Bytes,
+    count : @repr.VarUInt32,
+  ) = #(
+    id = 0x1122_3344_5566_7788UL,
+    active = true,
+    name = "wire-row",
+    payload = b"\xDE\xAD\xBE\xEF",
+    count = @repr.VarUInt32(300U),
+  )
+  let encoded = @row.encode_wire_row(row)
+  let decoded = @row.decode_wire_row[#(
+    id : UInt64,
+    active : Bool,
+    name : String,
+    payload : Bytes,
+    count : @repr.VarUInt32,
+  )](encoded)
+  assert_eq(decoded.id, 0x1122_3344_5566_7788UL)
+  assert_eq(decoded.active, true)
+  assert_eq(decoded.name, "wire-row")
+  assert_eq(decoded.payload, b"\xDE\xAD\xBE\xEF")
+  assert_eq(decoded.count, @repr.VarUInt32(300U))
+
+  let empty_bytes = @row.encode_wire_row(#())
+  assert_eq(empty_bytes.length(), 0)
+  ignore(@row.decode_wire_row[#()](empty_bytes))
+
+  let pkt : PacketEnvelope = {
+    seq: 42UL,
+    topic: "telemetry/eu-west",
+    flags: b'\xA5',
+    ports: [80, 443, 8443],
+    note: Some("primary"),
+    checksum: @repr.Be(0xCAFE_BABEU),
+  }
+  let pkt_bytes = @row.encode_wire_struct(pkt)
+  assert_eq(@row.decode_wire_struct[PacketEnvelope](pkt_bytes), pkt)
+
+  let tf = TupleFrame(b'\x7F', 0x1122_3344U, (0x5566 : UInt16))
+  let tf_wire = @row.encode_wire_struct(tf)
+  assert_eq(@row.decode_wire_struct[TupleFrame](tf_wire), tf)
+
+  let foreign_vi : @repr.VarInt32 = @repr.VarInt32(-123456)
+  let vi_wire = @row.encode_wire_struct(foreign_vi)
+  assert_eq(@row.decode_wire_struct[@repr.VarInt32](vi_wire), foreign_vi)
+}
+
+///|
+test "repr/row: compile-time layout queries, assertions, and runtime StructLayout" {
+  // SensorFrame C-ABI: tag@0 (1), sample_id@4 (4), channel@8 (2), timestamp_ns@16 (8), valid@24 (1) -> 32, align 8
+  assert_eq(@row.size[SensorFrame](), 32)
+  assert_eq(@row.packed_size[SensorFrame](), 16)
+  assert_eq(@row.align[SensorFrame](), 8)
+  assert_eq(@row.struct_field_offset[SensorFrame, "tag"](), 0)
+  assert_eq(@row.struct_field_offset[SensorFrame, "sample_id"](), 4)
+  assert_eq(@row.struct_field_offset[SensorFrame, "channel"](), 8)
+  assert_eq(@row.struct_field_offset[SensorFrame, "timestamp_ns"](), 16)
+  assert_eq(@row.struct_field_offset[SensorFrame, "valid"](), 24)
+  assert_eq(@row.packed_struct_field_offset[SensorFrame, "sample_id"](), 1)
+  assert_eq(@row.packed_struct_field_offset[SensorFrame, "timestamp_ns"](), 7)
+  assert_eq(@row.packed_struct_field_offset[SensorFrame, "valid"](), 15)
+
+  @row.check_size[SensorFrame, 32]()
+  @row.check_align[SensorFrame, 16]()
+  assert_eq(@row.aligned_stride[SensorFrame, 16](), 32)
+  assert_eq(@row.aligned_stride[CompactPair, 16](), 16)
+
+  assert_eq(
+    @row.field_offset[#(
+      kind : Byte,
+      count : UInt32,
+      stamp : UInt64,
+    ), "count"](),
+    4,
+  )
+  assert_eq(
+    @row.packed_field_offset[#(
+      kind : Byte,
+      count : UInt32,
+      stamp : UInt64,
+    ), "stamp"](),
+    5,
+  )
+
+  // Runtime StructLayout parity
+  let sf_c = @row.struct_c_layout[SensorFrame]()
+  assert_eq(sf_c.field_count(), 5)
+  assert_eq(sf_c.layout().size(), 32)
+  assert_eq(sf_c.layout().align(), 8)
+  assert_eq(sf_c.offset(3), 16)
+
+  let pair_c = @row.struct_c_layout[CompactPair]()
+  assert_eq(pair_c.field_count(), 2)
+  assert_eq(pair_c.layout().size(), 8)
+  assert_eq(pair_c.offset(1), 4)
+
+  let pair_p = @row.struct_packed_layout[CompactPair]()
+  assert_eq(pair_p.layout().size(), 5)
+  assert_eq(pair_p.offset(1), 1)
+
+  let row_c = @row.row_c_layout[#(a : Byte, b : UInt32)](min_align=16)
+  assert_eq(row_c.layout().size(), 16)
+  assert_eq(row_c.layout().align(), 16)
+  let row_p = @row.row_packed_layout[#(a : Byte, b : UInt32)]()
+  assert_eq(row_p.layout().size(), 5)
+
+  // Tuple structs
+  assert_eq(@row.size[TupleFrame](), 12)
+  assert_eq(@row.packed_size[TupleFrame](), 7)
+  assert_eq(@row.align[TupleFrame](), 4)
+  let tf_c = @row.struct_c_layout[TupleFrame]()
+  assert_eq(tf_c.layout().size(), 12)
+  assert_eq(tf_c.offset(1), 4)
+  assert_eq(tf_c.offset(2), 8)
+}
+
+///|
+test "repr/row: Fixed C-ABI, packed, and O(1) field decode for rows and structs" {
+  let frame : SensorFrame = {
+    tag: b'\x7F',
+    sample_id: 0x0102_0304U,
+    channel: 0x0506,
+    timestamp_ns: 0x1122_3344_5566_7788UL,
+    valid: true,
+  }
+  let c_bytes = @row.encode_c_struct(frame)
+  assert_eq(c_bytes.length(), 32)
+  let rs = @repr.ReadSlice::from_bytes(c_bytes)
+  assert_true(rs.is_zero_range(1, 3))
+  assert_true(rs.is_zero_range(10, 6))
+  assert_true(rs.is_zero_range(25, 7))
+  assert_eq(@row.decode_c_struct[SensorFrame](c_bytes), frame)
+  assert_eq(
+    @row.read_struct_field[SensorFrame, "timestamp_ns"](c_bytes),
+    0x1122_3344_5566_7788UL,
+  )
+  assert_eq(@row.read_struct_field[SensorFrame, "valid"](c_bytes), true)
+
+  let p_bytes = @row.encode_packed_struct(frame)
+  assert_eq(p_bytes.length(), 16)
+  assert_eq(@row.decode_packed_struct[SensorFrame](p_bytes), frame)
+
+  // Tuple structs (multi-field and foreign single-field)
+  let tf = TupleFrame(b'\x2A', 0x1234_5678U, (0x9ABC : UInt16))
+  let tf_c = @row.encode_c_struct(tf)
+  assert_eq(tf_c.length(), 12)
+  assert_true(@repr.ReadSlice::from_bytes(tf_c).is_zero_range(1, 3))
+  assert_true(@repr.ReadSlice::from_bytes(tf_c).is_zero_range(10, 2))
+  assert_eq(@row.decode_c_struct[TupleFrame](tf_c), tf)
+
+  let tf_p = @row.encode_packed_struct(tf)
+  assert_eq(tf_p.length(), 7)
+  assert_eq(@row.decode_packed_struct[TupleFrame](tf_p), tf)
+
+  let vi : @repr.VarInt32 = @repr.VarInt32(-777)
+  let vi_bytes = @row.encode_c_struct(vi)
+  assert_eq(vi_bytes.length(), 4)
+  assert_eq(@row.decode_c_struct[@repr.VarInt32](vi_bytes), vi)
+
+  // NamedTuple rows
+  let row : #(kind : Byte, count : UInt32, stamp : UInt64) = #(
+    kind = b'\xAA',
+    count = 0xCAFE_BABEU,
+    stamp = 0x0102_0304_0506_0708UL,
+  )
+  let c_row = @row.encode_c_row(row)
+  assert_eq(c_row.length(), 16)
+  let dec_c = @row.decode_c_row[#(kind : Byte, count : UInt32, stamp : UInt64)](
+    c_row,
+  )
+  assert_eq(dec_c.count, 0xCAFE_BABEU)
+  assert_eq(
+    @row.read_field[#(kind : Byte, count : UInt32, stamp : UInt64), "stamp"](
+      c_row,
+    ),
+    0x0102_0304_0506_0708UL,
+  )
+
+  let p_row = @row.encode_packed_row(row)
+  assert_eq(p_row.length(), 13)
+  let dec_p = @row.decode_packed_row[#(
+    kind : Byte,
+    count : UInt32,
+    stamp : UInt64,
+  )](p_row)
+  assert_eq(dec_p.kind, b'\xAA')
+  assert_eq(dec_p.stamp, 0x0102_0304_0506_0708UL)
+}
+
+///|
+test "repr/row: contextual ByteOrder codecs" {
+  let be_buf = FixedArray::make(16, b'\x00')
+  let be_ws = @repr.WriteSlice::from_array(be_buf)
+  {
+    given _endian : @row.ByteOrder = .Big
+    @row.write_u16_endian(be_ws, 0, (0x1234 : UInt16))
+    @row.write_u32_endian(be_ws, 4, 0x1122_3344U)
+    @row.write_u64_endian(be_ws, 8, 0x0102_0304_0506_0708UL)
+    let rs = @repr.ReadSlice::from_bytes(be_ws.to_bytes())
+    assert_eq(@row.read_u16_endian(rs, 0), (0x1234 : UInt16))
+    assert_eq(@row.read_u32_endian(rs, 4), 0x1122_3344U)
+    assert_eq(@row.read_u64_endian(rs, 8), 0x0102_0304_0506_0708UL)
+  }
+  assert_eq(be_buf[0], b'\x12')
+  assert_eq(be_buf[4], b'\x11')
+  assert_eq(be_buf[7], b'\x44')
+
+  let le_buf = FixedArray::make(16, b'\x00')
+  let le_ws = @repr.WriteSlice::from_array(le_buf)
+  {
+    given _endian : @row.ByteOrder = .Little
+    @row.write_endian_at(le_ws, 0, (0x1234 : UInt16))
+    @row.write_endian_at(le_ws, 4, 0x1122_3344U)
+    let rs = @repr.ReadSlice::from_bytes(le_ws.to_bytes())
+    assert_eq(@row.read_endian_at(rs, 0), (0x1234 : UInt16))
+    assert_eq(@row.read_endian_at(rs, 4), 0x1122_3344U)
+  }
+  assert_eq(le_buf[0], b'\x34')
+  assert_eq(le_buf[4], b'\x44')
+
+  let pair_row : #(kind : Byte, value : UInt32) = #(
+    kind = b'\x2A',
+    value = 0x1122_3344U,
+  )
+  let pair : CompactPair = { kind: b'\x2A', value: 0x1122_3344U, }
+  let tf = TupleFrame(b'\x7F', 0x1122_3344U, (0x5566 : UInt16))
+  {
+    given _endian : @row.ByteOrder = .Big
+    let r_bytes = @row.encode_endian_c_row(pair_row)
+    assert_eq(r_bytes[4], b'\x11')
+    assert_eq(
+      @row.decode_endian_c_row[#(kind : Byte, value : UInt32)](r_bytes).value,
+      0x1122_3344U,
+    )
+
+    let s_bytes = @row.encode_endian_c_struct(pair)
+    assert_eq(s_bytes, r_bytes)
+    assert_eq(@row.decode_endian_c_struct[CompactPair](s_bytes), pair)
+
+    let t_bytes = @row.encode_endian_c_struct(tf)
+    assert_eq(t_bytes[4], b'\x11')
+    assert_eq(t_bytes[8], b'\x55')
+    assert_eq(@row.decode_endian_c_struct[TupleFrame](t_bytes), tf)
+  }
+}
+
+///|
+test "repr/row: Wire and Fixed decoders reject truncation, trailing bytes, limits, and invalid bool" {
+  let pkt : PacketEnvelope = {
+    seq: 1UL,
+    topic: "alpha",
+    flags: b'\x01',
+    ports: [8080],
+    note: None,
+    checksum: @repr.Be(1U),
+  }
+  let wire = @row.encode_wire_struct(pkt)
+
+  let trunc = FixedArray::makei(
+    wire.length() - 2,
+    fn(i) { wire[i] },
+  ).unsafe_reinterpret_as_bytes()
+  assert_true(
+    try {
+      ignore(@row.decode_wire_struct[PacketEnvelope](trunc))
+      false
+    } catch {
+      @repr.UnexpectedEof(..) => true
+      _ => false
+    },
+  )
+
+  let with_trailing = FixedArray::makei(
+    wire.length() + 1,
+    fn(i) {
+      if i < wire.length() { wire[i] } else { b'\x99' }
+    },
+  ).unsafe_reinterpret_as_bytes()
+  assert_true(
+    try {
+      ignore(@row.decode_wire_struct[PacketEnvelope](with_trailing))
+      false
+    } catch {
+      @repr.TrailingBytes(1) => true
+      _ => false
+    },
+  )
+
+  let tight = @repr.DecodeLimits::new(max_bytes=4)
+  assert_true(
+    try {
+      ignore(@row.decode_wire_struct[PacketEnvelope](wire, limits=tight))
+      false
+    } catch {
+      @repr.LimitExceeded(_) => true
+      _ => false
+    },
+  )
+
+  let frame : SensorFrame = {
+    tag: b'\x01',
+    sample_id: 2U,
+    channel: 3,
+    timestamp_ns: 4UL,
+    valid: true,
+  }
+  let c_bytes = @row.encode_c_struct(frame)
+  let short_c = FixedArray::makei(
+    16,
+    fn(i) { c_bytes[i] },
+  ).unsafe_reinterpret_as_bytes()
+  assert_true(
+    try {
+      ignore(@row.decode_c_struct[SensorFrame](short_c))
+      false
+    } catch {
+      @repr.LengthMismatch(expected=32, actual=16) => true
+      _ => false
+    },
+  )
+
+  let bad_bool = corrupt_byte(c_bytes, 24, b'\x02')
+  assert_true(
+    try {
+      ignore(@row.decode_c_struct[SensorFrame](bad_bool))
+      false
+    } catch {
+      @repr.InvalidBool(_) => true
+      _ => false
+    },
+  )
+
+  assert_true(
+    try {
+      let _ : Bool = @row.read_struct_field[SensorFrame, "valid"](b"\x01\x02")
+      false
+    } catch {
+      @repr.OutOfBounds(offset=0, need=32, available=2) => true
+      _ => false
+    },
+  )
+}

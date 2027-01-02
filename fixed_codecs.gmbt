@@ -1,0 +1,35 @@
+// Scalar `Fixed` (little-endian default) and `EndianFixed` (big-endian)
+// implementations generated at compile time by `repr/internal/macros`.
+const ScalarFixed = @repr_gen.scalar_fixed! {
+  Byte: layout_u8, u8, u8;
+  Bool: layout_bool, bool, bool;
+  Int16: layout_i16, i16_le, i16_be;
+  UInt16: layout_u16, u16_le, u16_be;
+  Int32: layout_i32, i32_le, i32_be;
+  UInt32: layout_u32, u32_le, u32_be;
+  Char: layout_char, char_le, char_be;
+  Int64: layout_i64, i64_le, i64_be;
+  UInt64: layout_u64, u64_le, u64_be;
+  Float: layout_f32, f32_le, f32_be;
+  Double: layout_f64, f64_le, f64_be;
+}
+
+///|
+/// Fixed-length 4-byte value (IPv4 addresses, FourCC tags, magic headers).
+const Bytes4 = @repr_gen.fixed_bytes! { 4 }
+
+///|
+/// Fixed-length 8-byte value (64-bit hashes, tokens, short keys).
+const Bytes8 = @repr_gen.fixed_bytes! { 8 }
+
+///|
+/// Fixed-length 16-byte value (UUIDs, IPv6 addresses, 128-bit digests).
+const Bytes16 = @repr_gen.fixed_bytes! { 16 }
+
+///|
+/// Fixed-length 32-byte value (SHA-256 digests, Ed25519 keys, cryptographic seeds).
+const Bytes32 = @repr_gen.fixed_bytes! { 32 }
+
+///|
+/// Fixed-length 64-byte value (SHA-512 digests, Ed25519 signatures).
+const Bytes64 = @repr_gen.fixed_bytes! { 64 }

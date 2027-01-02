@@ -1,0 +1,409 @@
+///|
+/// Bit ordering for `BitReader` and `BitWriter`.
+#derive(Eq, Debug)
+pub(all) enum BitOrder {
+  Lsb0
+  Msb0
+}
+
+///|
+pub extend BitOrder with Eq::{equal}
+
+///|
+trait BitWord {
+  type Raw
+  fn max_bits(self : Self) -> Int
+  fn mask_bits(self : Self, width : Int) -> Self::Raw
+  fn extract_shifted(self : Self, shift : Int, mask : Self::Raw) -> Self::Raw
+  fn replace_shifted(
+    self : Self,
+    shift : Int,
+    mask : Self::Raw,
+    value : Self::Raw,
+  ) -> Self::Raw
+}
+
+///|
+impl BitWord for UInt32 {
+  type Raw = UInt32
+  fn max_bits(self) {
+    ignore(self)
+    32
+  }
+  fn mask_bits(self, width) {
+    ignore(self)
+    if width == 32 {
+      0xFFFF_FFFFU
+    } else {
+      (1U << width) - 1U
+    }
+  }
+  fn extract_shifted(self, shift, mask) {
+    (self >> shift) & mask
+  }
+  fn replace_shifted(self, shift, mask, value) {
+    (self & (mask << shift).lnot()) | ((value & mask) << shift)
+  }
+}
+
+///|
+impl BitWord for UInt64 {
+  type Raw = UInt64
+  fn max_bits(self) {
+    ignore(self)
+    64
+  }
+  fn mask_bits(self, width) {
+    ignore(self)
+    if width == 64 {
+      0xFFFF_FFFF_FFFF_FFFFUL
+    } else {
+      (1UL << width) - 1UL
+    }
+  }
+  fn extract_shifted(self, shift, mask) {
+    (self >> shift) & mask
+  }
+  fn replace_shifted(self, shift, mask, value) {
+    (self & (mask << shift).lnot()) | ((value & mask) << shift)
+  }
+}
+
+///|
+/// Extracts `width` bits (`1..32` for `UInt32`, `1..64` for `UInt64`) starting
+/// at LSB bit offset `shift` from `word`.
+#graft.specialize(UInt32, UInt64)
+#graft.export_mbt(UInt32 as get_bits_u32, UInt64 as get_bits_u64)
+pub fn get_bits[W : BitWord](
+  word : W,
+  shift : Int,
+  width : Int,
+) -> W::Raw raise ReprError {
+  let cap = word.max_bits()
+  guard shift >= 0 && width >= 1 && width <= cap && shift <= cap - width else {
+    raise InvalidLayout(size=width, align=1)
+  }
+  let mask = word.mask_bits(width)
+  word.extract_shifted(shift, mask)
+}
+
+///|
+/// Replaces `width` bits (`1..32` for `UInt32`, `1..64` for `UInt64`) starting
+/// at LSB bit offset `shift` in `word`.
+#graft.specialize(UInt32, UInt64)
+#graft.export_mbt(UInt32 as set_bits_u32, UInt64 as set_bits_u64)
+pub fn set_bits[W : BitWord](
+  word : W,
+  shift : Int,
+  width : Int,
+  value : W::Raw,
+) -> W::Raw raise ReprError {
+  let cap = word.max_bits()
+  guard shift >= 0 && width >= 1 && width <= cap && shift <= cap - width else {
+    raise InvalidLayout(size=width, align=1)
+  }
+  let mask = word.mask_bits(width)
+  word.replace_shifted(shift, mask, value)
+}
+
+///|
+/// Extracts a sign-extended `width`-bit signed integer (1..32) from `word`.
+pub fn get_signed_bits_i32(
+  word : UInt32,
+  shift : Int,
+  width : Int,
+) -> Int32 raise ReprError {
+  let raw = get_bits_u32(word, shift, width).reinterpret_as_int()
+  let s = 32 - width
+  raw << s >> s
+}
+
+///|
+/// Extracts a sign-extended `width`-bit signed integer (1..64) from `word`.
+pub fn get_signed_bits_i64(
+  word : UInt64,
+  shift : Int,
+  width : Int,
+) -> Int64 raise ReprError {
+  let raw = get_bits_u64(word, shift, width).reinterpret_as_int64()
+  let s = 64 - width
+  raw << s >> s
+}
+
+///|
+/// Raises `ReprError::InvalidDiscriminant` when any bit outside `allowed_mask` is set.
+pub fn check_reserved_bits_u32(
+  word : UInt32,
+  allowed_mask : UInt32,
+) -> Unit raise ReprError {
+  let bad = word & allowed_mask.lnot()
+  guard bad == 0U else { raise InvalidDiscriminant(bad.reinterpret_as_int()) }
+}
+
+///|
+/// Raises `ReprError::InvalidDiscriminant` when any bit outside `allowed_mask` is set.
+pub fn check_reserved_bits_u64(
+  word : UInt64,
+  allowed_mask : UInt64,
+) -> Unit raise ReprError {
+  let bad = word & allowed_mask.lnot()
+  if bad != 0UL {
+    let lo = bad.to_int()
+    let code = if lo != 0 { lo } else { (bad >> 32).to_int() }
+    raise InvalidDiscriminant(code)
+  }
+}
+
+///|
+/// Bit-level sequential reader over an immutable `BytesView` (`Lsb0` or `Msb0`).
+struct BitReader {
+  data : Bytes
+  start : Int
+  total_bits : Int64
+  mut bit_pos : Int64
+  order : BitOrder
+}
+
+///|
+pub fn BitReader::from_view(
+  view : BytesView,
+  order~ : BitOrder = .Lsb0,
+) -> BitReader {
+  {
+    data: view.data(),
+    start: view.start_offset(),
+    total_bits: view.length().to_int64() * 8L,
+    bit_pos: 0L,
+    order,
+  }
+}
+
+///|
+pub fn BitReader::bits_remaining(self : BitReader) -> Int64 {
+  self.total_bits - self.bit_pos
+}
+
+///|
+pub fn BitReader::align_to_byte(self : BitReader) -> Unit {
+  let rem = self.bit_pos & 7L
+  if rem != 0L {
+    self.bit_pos += 8L - rem
+  }
+}
+
+///|
+pub fn BitReader::read_bit(self : BitReader) -> Bool raise ReprError {
+  guard self.bit_pos < self.total_bits else {
+    raise UnexpectedEof(need=1, remaining=0)
+  }
+  let byte_idx = self.start + (self.bit_pos >> 3).to_int()
+  let bit_idx = (self.bit_pos & 7L).to_int()
+  let b = self.data.unsafe_get(byte_idx).to_uint()
+  self.bit_pos += 1L
+  match self.order {
+    Lsb0 => ((b >> bit_idx) & 1U) != 0U
+    Msb0 => ((b >> (7 - bit_idx)) & 1U) != 0U
+  }
+}
+
+///|
+pub fn BitReader::read_u64(
+  self : BitReader,
+  nbits : Int,
+) -> UInt64 raise ReprError {
+  guard nbits >= 0 && nbits <= 64 else { raise InvalidLength(nbits) }
+  if nbits == 0 {
+    return 0UL
+  }
+  let need = nbits.to_int64()
+  let rem = self.total_bits - self.bit_pos
+  guard rem >= need else {
+    raise UnexpectedEof(need=nbits, remaining=rem.to_int())
+  }
+  let mut acc = 0UL
+  match self.order {
+    Lsb0 =>
+      for i in 0..<nbits {
+        let byte_idx = self.start + (self.bit_pos >> 3).to_int()
+        let bit_idx = (self.bit_pos & 7L).to_int()
+        let bit = ((self.data.unsafe_get(byte_idx).to_uint() >> bit_idx) &
+          1U).to_uint64()
+        acc = acc | (bit << i)
+        self.bit_pos += 1L
+      }
+    Msb0 =>
+      for _ in 0..<nbits {
+        let byte_idx = self.start + (self.bit_pos >> 3).to_int()
+        let bit_idx = (self.bit_pos & 7L).to_int()
+        let bit = ((self.data.unsafe_get(byte_idx).to_uint() >> (7 - bit_idx)) &
+          1U).to_uint64()
+        acc = (acc << 1) | bit
+        self.bit_pos += 1L
+      }
+  }
+  acc
+}
+
+///|
+pub fn BitReader::read_u32(
+  self : BitReader,
+  nbits : Int,
+) -> UInt32 raise ReprError {
+  guard nbits >= 0 && nbits <= 32 else { raise InvalidLength(nbits) }
+  self.read_u64(nbits).to_uint()
+}
+
+///|
+pub fn BitReader::read_i32(
+  self : BitReader,
+  nbits : Int,
+) -> Int32 raise ReprError {
+  guard nbits >= 1 && nbits <= 32 else { raise InvalidLength(nbits) }
+  let raw = self.read_u32(nbits).reinterpret_as_int()
+  let s = 32 - nbits
+  raw << s >> s
+}
+
+///|
+pub fn BitReader::read_i64(
+  self : BitReader,
+  nbits : Int,
+) -> Int64 raise ReprError {
+  guard nbits >= 1 && nbits <= 64 else { raise InvalidLength(nbits) }
+  let raw = self.read_u64(nbits).reinterpret_as_int64()
+  let s = 64 - nbits
+  raw << s >> s
+}
+
+///|
+/// Bit-level sequential writer (`Lsb0` or `Msb0`), packing tightly into bytes.
+struct BitWriter {
+  mut data : FixedArray[Byte]
+  mut byte_len : Int
+  mut cur_byte : UInt32
+  mut bit_in_byte : Int
+  order : BitOrder
+}
+
+///|
+pub fn BitWriter::new(
+  capacity~ : Int = 32,
+  order~ : BitOrder = .Lsb0,
+) -> BitWriter {
+  let cap = if capacity > 0 { capacity } else { 0 }
+  {
+    data: FixedArray::make(cap, b'\x00'),
+    byte_len: 0,
+    cur_byte: 0U,
+    bit_in_byte: 0,
+    order,
+  }
+}
+
+///|
+fn BitWriter::push_byte(self : BitWriter, b : Byte) -> Unit {
+  if self.byte_len >= self.data.length() {
+    let cur = self.data.length().to_int64()
+    let next = if cur < 8L { 8L } else { cur * 2L }
+    let nd = FixedArray::make(next.to_int(), b'\x00')
+    if self.byte_len > 0 {
+      nd.unsafe_blit(0, self.data, 0, self.byte_len)
+    }
+    self.data = nd
+  }
+  self.data.unsafe_set(self.byte_len, b)
+  self.byte_len += 1
+}
+
+///|
+pub fn BitWriter::write_bit(self : BitWriter, bit : Bool) -> Unit {
+  let v = if bit { 1U } else { 0U }
+  match self.order {
+    Lsb0 => self.cur_byte = self.cur_byte | (v << self.bit_in_byte)
+    Msb0 => self.cur_byte = self.cur_byte | (v << (7 - self.bit_in_byte))
+  }
+  self.bit_in_byte += 1
+  if self.bit_in_byte == 8 {
+    self.push_byte(self.cur_byte.to_byte())
+    self.cur_byte = 0U
+    self.bit_in_byte = 0
+  }
+}
+
+///|
+pub fn BitWriter::write_u64(
+  self : BitWriter,
+  value : UInt64,
+  nbits : Int,
+) -> Unit raise ReprError {
+  guard nbits >= 0 && nbits <= 64 else { raise InvalidLength(nbits) }
+  match self.order {
+    Lsb0 =>
+      for i in 0..<nbits {
+        self.write_bit(((value >> i) & 1UL) != 0UL)
+      }
+    Msb0 =>
+      for i = nbits - 1; i >= 0; i = i - 1 {
+        self.write_bit(((value >> i) & 1UL) != 0UL)
+      }
+  }
+}
+
+///|
+pub fn BitWriter::write_u32(
+  self : BitWriter,
+  value : UInt32,
+  nbits : Int,
+) -> Unit raise ReprError {
+  guard nbits >= 0 && nbits <= 32 else { raise InvalidLength(nbits) }
+  self.write_u64(value.to_uint64(), nbits)
+}
+
+///|
+pub fn BitWriter::write_i32(
+  self : BitWriter,
+  value : Int32,
+  nbits : Int,
+) -> Unit raise ReprError {
+  guard nbits >= 1 && nbits <= 32 else { raise InvalidLength(nbits) }
+  self.write_u32(value.reinterpret_as_uint(), nbits)
+}
+
+///|
+pub fn BitWriter::write_i64(
+  self : BitWriter,
+  value : Int64,
+  nbits : Int,
+) -> Unit raise ReprError {
+  guard nbits >= 1 && nbits <= 64 else { raise InvalidLength(nbits) }
+  self.write_u64(value.reinterpret_as_uint64(), nbits)
+}
+
+///|
+pub fn BitWriter::align_to_byte(self : BitWriter) -> Unit {
+  if self.bit_in_byte > 0 {
+    self.push_byte(self.cur_byte.to_byte())
+    self.cur_byte = 0U
+    self.bit_in_byte = 0
+  }
+}
+
+///|
+pub fn BitWriter::to_bytes(self : BitWriter) -> Bytes {
+  let total = if self.bit_in_byte > 0 {
+    self.byte_len + 1
+  } else {
+    self.byte_len
+  }
+  if total == 0 {
+    return b""
+  }
+  let out = FixedArray::make(total, b'\x00')
+  if self.byte_len > 0 {
+    out.unsafe_blit(0, self.data, 0, self.byte_len)
+  }
+  if self.bit_in_byte > 0 {
+    out.unsafe_set(self.byte_len, self.cur_byte.to_byte())
+  }
+  out.unsafe_reinterpret_as_bytes()
+}

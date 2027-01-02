@@ -1,0 +1,1312 @@
+///|
+const REPR_PKG : String = "graft-contrib/repr"
+
+///|
+fn is_pow2(n : Int) -> Bool {
+  n > 0 && (n & (n - 1)) == 0
+}
+
+///|
+fn align_up(off : Int, align : Int) -> Int {
+  if align <= 1 {
+    off
+  } else {
+    ((off + align - 1) / align) * align
+  }
+}
+
+///|
+fn repr_sym(in_repr_pkg : Bool, sym : String) -> @elab.Ident {
+  if in_repr_pkg {
+    @elab.Ident::raw(sym)
+  } else {
+    @elab.Ident::pkg(REPR_PKG, sym)
+  }
+}
+
+///|
+fn item_with_attrs(
+  is_pub : Bool,
+  inline_attr~ : Bool = false,
+  body : @elab.Quote,
+) -> @elab.Quote {
+  match (is_pub, inline_attr) {
+    (true, true) =>
+      @graft.quote! {
+        #inline
+        pub $body
+      }
+    (true, false) => @graft.quote! { pub $body }
+    (false, true) =>
+      @graft.quote! {
+        #warnings("-unused_value")
+        #inline
+        $body
+      }
+    (false, false) =>
+      @graft.quote! {
+        #warnings("-unused_value")
+        $body
+      }
+  }
+}
+
+///|
+fn pad_stmt_quote(poff : Int, plen : Int) -> @elab.Quote {
+  if plen == 1 {
+    @graft.quote! { w.u8($poff, b'\x00') }
+  } else {
+    @graft.quote! { w.zero_range($poff, $plen) }
+  }
+}
+
+///|
+priv enum FixedLayoutMode {
+  C(Int)
+  Packed
+  Transparent
+}
+
+///|
+priv struct ScalarFixedSpec {
+  size : Int
+  align : Int
+  le_read : String
+  le_write : String
+  be_read : String
+  be_write : String
+}
+
+///|
+fn fixed_schema() -> @schema.AttrSchema {
+  @schema.AttrSchema::new(
+    "repr::fixed",
+    flags=[
+      @schema.AttrKeySpec::new(
+        "C",
+        Str,
+        doc="Use C ABI natural alignment and trailing padding.",
+      ),
+      @schema.AttrKeySpec::new(
+        "packed",
+        Str,
+        doc="Pack fields tightly with alignment 1 and zero padding.",
+      ),
+      @schema.AttrKeySpec::new(
+        "transparent",
+        Str,
+        doc="Single-field transparent newtype wire layout.",
+      ),
+    ],
+    keys=[
+      @schema.AttrKeySpec::new(
+        "align",
+        PosInt,
+        doc="Minimum struct alignment (power of two).",
+      ),
+    ],
+    allow_extra=true,
+  )
+}
+
+///|
+fn bitfield_schema() -> @schema.AttrSchema {
+  @schema.AttrSchema::new(
+    "repr::bitfield",
+    flags=[
+      @schema.AttrKeySpec::new(
+        "u32",
+        Str,
+        aliases=["UInt32"],
+        doc="32-bit carrier.",
+      ),
+      @schema.AttrKeySpec::new(
+        "u64",
+        Str,
+        aliases=["UInt64"],
+        doc="64-bit carrier.",
+      ),
+      @schema.AttrKeySpec::new("be", Str, doc="Big-endian wire order."),
+      @schema.AttrKeySpec::new("le", Str, doc="Little-endian wire order."),
+    ],
+    allow_extra=true,
+  )
+}
+
+///|
+fn parse_fixed_mode(args : @elab.Syntax, target : @elab.DeclView) -> (
+  FixedLayoutMode,
+  @schema.ParsedAttr,
+) raise @elab.ElabFail {
+  let parsed = fixed_schema().parse(args, target~)
+  let is_c = parsed.has_flag("C")
+  let is_packed = parsed.has_flag("packed")
+  let is_transparent = parsed.has_flag("transparent")
+  let mut has_align = false
+  let mut min_align : Int = 1
+  if parsed.get_int("align") is Some(n) {
+    if !is_pow2(n) {
+      let sp = parsed.value_span("align").unwrap_or(args.span)
+      raise @elab.ElabFail::error(
+        "#@repr.fixed invalid align=\{n} (expected power of two)",
+        span=sp,
+      )
+    }
+    min_align = n
+    has_align = true
+  }
+  for extra in parsed.extras() {
+    match extra {
+      Pos(raw=part, span~) =>
+        if part.has_prefix("align(") && part.has_suffix(")") {
+          let val = part.clamped_view(start=6, end=part.length() - 1).to_owned()
+          match @elab.parse_positive_int(val) {
+            Some(n) if is_pow2(n) => {
+              min_align = n
+              has_align = true
+            }
+            _ =>
+              raise @elab.ElabFail::error(
+                "#@repr.fixed invalid align(\{val}) (expected power of two)",
+                span~,
+              )
+          }
+        } else {
+          raise @elab.ElabFail::error(
+            "#@repr.fixed unsupported option '\{part}'",
+            span~,
+          )
+        }
+      Kv(key~, key_span~, ..) =>
+        raise @elab.ElabFail::error(
+          "#@repr.fixed unsupported option '\{key}'",
+          span=key_span,
+        )
+    }
+  }
+  if is_c && (is_packed || is_transparent) {
+    raise @elab.ElabFail::error(
+      "#@repr.fixed cannot combine C with packed/transparent",
+      span=args.span,
+    )
+  }
+  if is_packed && (is_c || is_transparent || has_align) {
+    raise @elab.ElabFail::error(
+      "#@repr.fixed packed cannot be combined with C, transparent, or align",
+      span=args.span,
+    )
+  }
+  if is_transparent && (is_c || is_packed || has_align) {
+    raise @elab.ElabFail::error(
+      "#@repr.fixed transparent cannot be combined with C, packed, or align",
+      span=args.span,
+    )
+  }
+  let mode : FixedLayoutMode = if is_packed {
+    Packed
+  } else if is_transparent {
+    Transparent
+  } else if is_c || has_align { C(min_align) } else { C(1) }
+  (mode, parsed)
+}
+
+///|
+fn scalar_fixed_info(ty : @elab.Ty) -> ScalarFixedSpec? {
+  match ty {
+    Prim(Byte) =>
+      Some(
+        {
+          size: 1,
+          align: 1,
+          le_read: "u8",
+          le_write: "u8",
+          be_read: "u8",
+          be_write: "u8",
+        },
+      )
+    Prim(Bool) =>
+      Some(
+        {
+          size: 1,
+          align: 1,
+          le_read: "bool",
+          le_write: "bool",
+          be_read: "bool",
+          be_write: "bool",
+        },
+      )
+    Prim(Int16) =>
+      Some(
+        {
+          size: 2,
+          align: 2,
+          le_read: "i16_le",
+          le_write: "i16_le",
+          be_read: "i16_be",
+          be_write: "i16_be",
+        },
+      )
+    Prim(UInt16) =>
+      Some(
+        {
+          size: 2,
+          align: 2,
+          le_read: "u16_le",
+          le_write: "u16_le",
+          be_read: "u16_be",
+          be_write: "u16_be",
+        },
+      )
+    Prim(Int) =>
+      Some(
+        {
+          size: 4,
+          align: 4,
+          le_read: "i32_le",
+          le_write: "i32_le",
+          be_read: "i32_be",
+          be_write: "i32_be",
+        },
+      )
+    Prim(UInt) =>
+      Some(
+        {
+          size: 4,
+          align: 4,
+          le_read: "u32_le",
+          le_write: "u32_le",
+          be_read: "u32_be",
+          be_write: "u32_be",
+        },
+      )
+    Prim(Char) =>
+      Some(
+        {
+          size: 4,
+          align: 4,
+          le_read: "char_le",
+          le_write: "char_le",
+          be_read: "char_be",
+          be_write: "char_be",
+        },
+      )
+    Prim(Float) =>
+      Some(
+        {
+          size: 4,
+          align: 4,
+          le_read: "f32_le",
+          le_write: "f32_le",
+          be_read: "f32_be",
+          be_write: "f32_be",
+        },
+      )
+    Prim(Int64) =>
+      Some(
+        {
+          size: 8,
+          align: 8,
+          le_read: "i64_le",
+          le_write: "i64_le",
+          be_read: "i64_be",
+          be_write: "i64_be",
+        },
+      )
+    Prim(UInt64) =>
+      Some(
+        {
+          size: 8,
+          align: 8,
+          le_read: "u64_le",
+          le_write: "u64_le",
+          be_read: "u64_be",
+          be_write: "u64_be",
+        },
+      )
+    Prim(Double) =>
+      Some(
+        {
+          size: 8,
+          align: 8,
+          le_read: "f64_le",
+          le_write: "f64_le",
+          be_read: "f64_be",
+          be_write: "f64_be",
+        },
+      )
+    Named(tr, args) if args.is_empty() =>
+      match tr.name {
+        "Int32" =>
+          Some(
+            {
+              size: 4,
+              align: 4,
+              le_read: "i32_le",
+              le_write: "i32_le",
+              be_read: "i32_be",
+              be_write: "i32_be",
+            },
+          )
+        "UInt32" =>
+          Some(
+            {
+              size: 4,
+              align: 4,
+              le_read: "u32_le",
+              le_write: "u32_le",
+              be_read: "u32_be",
+              be_write: "u32_be",
+            },
+          )
+        "Bytes4" =>
+          Some(
+            {
+              size: 4,
+              align: 1,
+              le_read: "bytes4",
+              le_write: "bytes4",
+              be_read: "bytes4",
+              be_write: "bytes4",
+            },
+          )
+        "Bytes8" =>
+          Some(
+            {
+              size: 8,
+              align: 1,
+              le_read: "bytes8",
+              le_write: "bytes8",
+              be_read: "bytes8",
+              be_write: "bytes8",
+            },
+          )
+        "Bytes16" =>
+          Some(
+            {
+              size: 16,
+              align: 1,
+              le_read: "bytes16",
+              le_write: "bytes16",
+              be_read: "bytes16",
+              be_write: "bytes16",
+            },
+          )
+        "Bytes32" =>
+          Some(
+            {
+              size: 32,
+              align: 1,
+              le_read: "bytes32",
+              le_write: "bytes32",
+              be_read: "bytes32",
+              be_write: "bytes32",
+            },
+          )
+        "Bytes64" =>
+          Some(
+            {
+              size: 64,
+              align: 1,
+              le_read: "bytes64",
+              le_write: "bytes64",
+              be_read: "bytes64",
+              be_write: "bytes64",
+            },
+          )
+        _ => None
+      }
+    _ => None
+  }
+}
+
+///|
+fn is_endian_wrapper(ty : @elab.Ty) -> @elab.Ty? {
+  match ty {
+    Named(tr, args) if (tr.name == "Be" || tr.name == "Le") &&
+      args.length() == 1 => Some(args[0])
+    _ => None
+  }
+}
+
+///|
+fn is_endian_scalar(ty : @elab.Ty) -> Bool {
+  match ty {
+    Prim(
+      Int16 | UInt16 | Int | UInt | Char | Float | Int64 | UInt64 | Double
+    ) => true
+    Named(tr, args) if args.is_empty() &&
+      (tr.name == "Int32" || tr.name == "UInt32") => true
+    _ => false
+  }
+}
+
+///|
+fn is_fixed_bytes_method(m : String) -> Bool {
+  m == "bytes4" ||
+  m == "bytes8" ||
+  m == "bytes16" ||
+  m == "bytes32" ||
+  m == "bytes64"
+}
+
+///|
+fn has_repr_attr(attrs : Array[@elab.AttrView], name : String) -> Bool {
+  for a in attrs {
+    if a.name == name || a.name == "repr.\{name}" || a.name == "@repr.\{name}" {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn find_repr_attr(
+  attrs : Array[@elab.AttrView],
+  name : String,
+) -> @elab.AttrView? {
+  for a in attrs {
+    if a.name == name || a.name == "repr.\{name}" || a.name == "@repr.\{name}" {
+      return Some(a)
+    }
+  }
+  None
+}
+
+///|
+fn resolve_nested_layout(ty : @elab.Ty, ctx : @elab.DeclCtx, depth : Int) -> (
+  Int,
+  Int,
+)? {
+  if depth > 8 {
+    return None
+  }
+  if scalar_fixed_info(ty) is Some(spec) {
+    return Some((spec.size, spec.align))
+  }
+  if is_endian_wrapper(ty) is Some(inner) {
+    if is_endian_scalar(inner) {
+      if scalar_fixed_info(inner) is Some(spec) {
+        return Some((spec.size, spec.align))
+      }
+    }
+    return None
+  }
+  match ty {
+    Named(tr, args) if args.is_empty() => {
+      let decl = match ctx.lookup_decl(tr.name, pkg=tr.pkg) {
+        Some(d) => Some(d)
+        None => ctx.lookup_decl(tr.name)
+      }
+      match decl {
+        Some(Struct(sv)) => {
+          guard find_repr_attr(sv.attrs, "fixed") is Some(attr) else {
+            return None
+          }
+          let parsed = parse_fixed_mode(attr.args, Struct(sv)) catch {
+            _ => return None
+          }
+          let (mode, _) = parsed
+          match compute_struct_layout(sv.fields, mode, ctx, depth + 1) {
+            Ok((total_size, total_align, _, _)) =>
+              Some((total_size, total_align))
+            Err(_) => None
+          }
+        }
+        _ => None
+      }
+    }
+    _ => None
+  }
+}
+
+///|
+fn compute_struct_layout(
+  fields : Array[@elab.FieldView],
+  mode : FixedLayoutMode,
+  ctx : @elab.DeclCtx,
+  depth : Int,
+) -> Result[(Int, Int, Array[(Int, Int)], Array[(Int, Int)]), String] {
+  let mut off : Int = 0
+  let mut max_align : Int = match mode {
+    C(min_a) => min_a
+    Packed => 1
+    Transparent => 1
+  }
+  let offsets : Array[(Int, Int)] = []
+  let pads : Array[(Int, Int)] = []
+  match mode {
+    Transparent => {
+      if fields.length() != 1 {
+        return Err("#@repr.fixed(transparent) requires exactly 1 field")
+      }
+      let f = fields[0]
+      guard resolve_nested_layout(f.ty, ctx, depth) is Some((sz, al)) else {
+        return Err(
+          "#@repr.fixed unsupported field type '\{f.ty.to_source()}' on '\{f.name}'",
+        )
+      }
+      offsets.push((0, sz))
+      Ok((sz, al, offsets, pads))
+    }
+    Packed => {
+      for f in fields {
+        guard resolve_nested_layout(f.ty, ctx, depth) is Some((sz, _)) else {
+          return Err(
+            "#@repr.fixed unsupported field type '\{f.ty.to_source()}' on '\{f.name}'",
+          )
+        }
+        offsets.push((off, sz))
+        off = off + sz
+      }
+      Ok((off, 1, offsets, pads))
+    }
+    C(_) => {
+      for f in fields {
+        guard resolve_nested_layout(f.ty, ctx, depth) is Some((sz, al)) else {
+          return Err(
+            "#@repr.fixed unsupported field type '\{f.ty.to_source()}' on '\{f.name}'",
+          )
+        }
+        let aligned = align_up(off, al)
+        if aligned > off {
+          pads.push((off, aligned - off))
+        }
+        if al > max_align {
+          max_align = al
+        }
+        offsets.push((aligned, sz))
+        off = aligned + sz
+      }
+      let total = align_up(off, max_align)
+      if total > off {
+        pads.push((off, total - off))
+      }
+      Ok((total, max_align, offsets, pads))
+    }
+  }
+}
+
+///|
+/// Compile-time `#@repr.fixed(C | C, align=N | packed | transparent)` macro
+/// generating constant-offset `Fixed` encode/decode impls and
+/// static layout constants in pure MoonBit.
+#graft.decl_elab("fixed", helpers=["be", "le"])
+pub fn macro_fixed(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  guard site is Attr(target~, args~, span~, ..) else {
+    raise @elab.ElabFail::error(
+      "#@repr.fixed requires a concrete struct declaration",
+      span=site.span(),
+    )
+  }
+  let decl = match target {
+    Struct(sv) => sv
+    Enum(ev) =>
+      raise @elab.ElabFail::error(
+        "#@repr.fixed only applies to structs, got enum '\{ev.name}'",
+        span~,
+      )
+    _ =>
+      raise @elab.ElabFail::error(
+        "#@repr.fixed requires a concrete struct declaration",
+        span~,
+      )
+  }
+  let name = decl.name
+  let is_pub = decl.vis.is_pub()
+  let type_params = decl.type_params
+  let fields = decl.fields
+  if !type_params.is_empty() {
+    raise @elab.ElabFail::error(
+      "#@repr.fixed does not support generic structs",
+      span=if args.span.is_empty() { span } else { args.span },
+    )
+  }
+  let (mode, parsed) = parse_fixed_mode(args, target)
+  if fields.is_empty() {
+    raise @elab.ElabFail::error(
+      "#@repr.fixed requires at least one field",
+      span~,
+    )
+  }
+  for f in fields {
+    let fspan = if f.span.is_empty() { span } else { f.span }
+    let has_be = has_repr_attr(f.attrs, "be")
+    let has_le = has_repr_attr(f.attrs, "le")
+    if has_be && has_le {
+      raise @elab.ElabFail::error(
+        "#@repr.fixed field '\{f.name}' cannot carry both #@repr.be and #@repr.le",
+        span=fspan,
+      )
+    }
+    if (has_be || has_le) && is_endian_wrapper(f.ty) is Some(_) {
+      raise @elab.ElabFail::error(
+        "#@repr.fixed field '\{f.name}' already uses Be/Le wrapper; omit #@repr.be/#@repr.le",
+        span=fspan,
+      )
+    }
+  }
+  let (total_size, total_align, offsets, pads) = match compute_struct_layout(
+    fields,
+    mode,
+    ctx,
+    0,
+  ) {
+    Ok(res) => res
+    Err(msg) => raise @elab.ElabFail::error(msg, span~)
+  }
+
+  let in_repr = ctx.pkg_name() == REPR_PKG
+  let name_id = @elab.Ident::raw(name, span=decl.span)
+  let layout_id = @elab.Ident::raw("__repr_layout_\{name}")
+  let layout_ty = repr_sym(in_repr, "Layout")
+  let fixed_tr = repr_sym(in_repr, "Fixed")
+  let items : Array[@elab.Quote] = []
+
+  items.push(
+    item_with_attrs(
+      is_pub,
+      @graft.quote! {
+        fn $name_id::fixed_size() -> Int {
+          $total_size
+        }
+      },
+    ),
+  )
+  items.push(
+    item_with_attrs(
+      is_pub,
+      @graft.quote! {
+        fn $name_id::fixed_align() -> Int {
+          $total_align
+        }
+      },
+    ),
+  )
+
+  for i in 0..<fields.length() {
+    let f = fields[i]
+    let (foff, _) = offsets[i]
+    let offset_fn = @elab.Ident::raw("offset_\{f.name}", span=f.span)
+    items.push(
+      item_with_attrs(
+        is_pub,
+        @graft.quote! {
+          fn $name_id::$offset_fn() -> Int {
+            $foff
+          }
+        },
+      ),
+    )
+  }
+
+  let layout_let = @graft.quote! {
+    let $layout_id : $layout_ty = $layout_ty::const_new(
+      $total_size,
+      align=$total_align,
+    )
+  }
+  items.push(
+    if is_pub {
+      layout_let
+    } else {
+      @graft.quote! {
+        #warnings("-unused_value")
+        $layout_let
+      }
+    },
+  )
+
+  items.push(
+    item_with_attrs(
+      is_pub,
+      inline_attr=true,
+      @graft.quote! {
+        impl $fixed_tr for $name_id with fn layout() {
+          $layout_id
+        }
+      },
+    ),
+  )
+
+  let decode_fields : Array[@elab.Quote] = []
+  for i in 0..<fields.length() {
+    let f = fields[i]
+    let (foff, fsz) = offsets[i]
+    let is_be = has_repr_attr(f.attrs, "be")
+    let fid = @elab.Ident::raw(f.name, span=f.span)
+    let rhs = match scalar_fixed_info(f.ty) {
+      Some(spec) => {
+        let rm = if is_be { spec.be_read } else { spec.le_read }
+        if is_fixed_bytes_method(rm) {
+          @graft.quote! { $fixed_tr::decode_fixed(r.sub($foff, $fsz)) }
+        } else {
+          let rm_id = @elab.Ident::raw(rm)
+          @graft.quote! { r.$rm_id($foff) }
+        }
+      }
+      None => @graft.quote! { $fixed_tr::decode_fixed(r.sub($foff, $fsz)) }
+    }
+    decode_fields.push(@graft.quote! { $fid: $rhs, })
+  }
+  items.push(
+    item_with_attrs(
+      is_pub,
+      inline_attr=true,
+      @graft.quote! {
+        impl $fixed_tr for $name_id with fn decode_fixed(r) {
+          {
+            $*(decode_fields, "\n    ")
+          }
+        }
+      },
+    ),
+  )
+
+  let encode_stmts : Array[@elab.Quote] = []
+  let mut pad_idx : Int = 0
+  for i in 0..<fields.length() {
+    let f = fields[i]
+    let (foff, fsz) = offsets[i]
+    while pad_idx < pads.length() && pads[pad_idx].0 < foff {
+      let (poff, plen) = pads[pad_idx]
+      encode_stmts.push(pad_stmt_quote(poff, plen))
+      pad_idx = pad_idx + 1
+    }
+    let is_be = has_repr_attr(f.attrs, "be")
+    let fid = @elab.Ident::raw(f.name, span=f.span)
+    let stmt = match scalar_fixed_info(f.ty) {
+      Some(spec) => {
+        let wm = if is_be { spec.be_write } else { spec.le_write }
+        if is_fixed_bytes_method(wm) {
+          @graft.quote! { $fixed_tr::encode_fixed(self.$fid, w.sub($foff, $fsz)) }
+        } else {
+          let wm_id = @elab.Ident::raw(wm)
+          @graft.quote! { w.$wm_id($foff, self.$fid) }
+        }
+      }
+      None =>
+        @graft.quote! { $fixed_tr::encode_fixed(self.$fid, w.sub($foff, $fsz)) }
+    }
+    encode_stmts.push(stmt)
+  }
+  while pad_idx < pads.length() {
+    let (poff, plen) = pads[pad_idx]
+    encode_stmts.push(pad_stmt_quote(poff, plen))
+    pad_idx = pad_idx + 1
+  }
+  items.push(
+    item_with_attrs(
+      is_pub,
+      inline_attr=true,
+      @graft.quote! {
+        impl $fixed_tr for $name_id with fn encode_fixed(self, w) {
+          $*(encode_stmts, "\n  ")
+        }
+      },
+    ),
+  )
+
+  parsed.record_ide(ctx, target~)
+  let detail = "repr.fixed size=\{total_size} align=\{total_align}"
+  @elab.DeclOut::items(@elab.Quote::items(items), detail~)
+}
+
+///|
+fn parse_bitfield_opts(args : @elab.Syntax, target : @elab.DeclView) -> (
+  Int,
+  Bool,
+  Map[String, String],
+  @schema.ParsedAttr,
+) raise @elab.ElabFail {
+  let parsed = bitfield_schema().parse(args, target~)
+  let has_u32 = parsed.has_flag("u32")
+  let has_u64 = parsed.has_flag("u64")
+  if has_u32 && has_u64 {
+    raise @elab.ElabFail::error(
+      "#@repr.bitfield cannot specify both 'u32' and 'u64'",
+      span=args.span,
+    )
+  }
+  let carrier : Int = if has_u64 { 64 } else { 32 }
+  let has_be = parsed.has_flag("be")
+  let has_le = parsed.has_flag("le")
+  if has_be && has_le {
+    raise @elab.ElabFail::error(
+      "#@repr.bitfield cannot specify both 'be' and 'le'",
+      span=args.span,
+    )
+  }
+  let big_endian = has_be
+  let overrides : Map[String, String] = Map([])
+  for extra in parsed.extras() {
+    match extra {
+      Kv(key~, key_span~, val~, ..) => {
+        if overrides.contains(key) {
+          raise @elab.ElabFail::error(
+            "#@repr.bitfield duplicate field override '\{key}'",
+            span=key_span,
+          )
+        }
+        overrides[key] = val
+      }
+      Pos(raw=part, span~) =>
+        raise @elab.ElabFail::error(
+          "#@repr.bitfield unsupported option '\{part}'",
+          span~,
+        )
+    }
+  }
+  (carrier, big_endian, overrides, parsed)
+}
+
+///|
+fn bit_ty_max_width(ty : @elab.Ty) -> Int? {
+  match ty {
+    Prim(Bool) => Some(1)
+    Prim(Byte) => Some(8)
+    Prim(Int16 | UInt16) => Some(16)
+    Prim(Int | UInt) => Some(32)
+    Prim(Int64 | UInt64) => Some(64)
+    Named(tr, args) if args.is_empty() &&
+      (tr.name == "Int32" || tr.name == "UInt32") => Some(32)
+    _ => None
+  }
+}
+
+///|
+fn carrier_mask_quote(width : Int, carrier : Int) -> @elab.Quote {
+  if carrier == 64 {
+    if width >= 64 {
+      @graft.quote! { 0xFFFF_FFFF_FFFF_FFFFUL }
+    } else {
+      @graft.quote! { ((1UL << $width) - 1UL) }
+    }
+  } else if width >= 32 {
+    @graft.quote! { 0xFFFF_FFFFU }
+  } else {
+    @graft.quote! { ((1U << $width) - 1U) }
+  }
+}
+
+///|
+fn to_carrier_field_quote(
+  field_id : @elab.Ident,
+  ty : @elab.Ty,
+  carrier : Int,
+) -> @elab.Quote {
+  if carrier == 64 {
+    match ty {
+      Prim(Bool) => @graft.quote! { (if self.$field_id { 1UL } else { 0UL }) }
+      Prim(Byte | UInt) => @graft.quote! { self.$field_id.to_uint64() }
+      Prim(Int16) =>
+        @graft.quote! { self.$field_id.to_int().reinterpret_as_uint().to_uint64() }
+      Prim(UInt16) => @graft.quote! { self.$field_id.to_uint().to_uint64() }
+      Prim(Int) =>
+        @graft.quote! { self.$field_id.reinterpret_as_uint().to_uint64() }
+      Prim(Int64) => @graft.quote! { self.$field_id.reinterpret_as_uint64() }
+      Named(tr, args) if args.is_empty() && tr.name == "Int32" =>
+        @graft.quote! { self.$field_id.reinterpret_as_uint().to_uint64() }
+      Named(tr, args) if args.is_empty() && tr.name == "UInt32" =>
+        @graft.quote! { self.$field_id.to_uint64() }
+      _ => @graft.quote! { self.$field_id }
+    }
+  } else {
+    match ty {
+      Prim(Bool) => @graft.quote! { (if self.$field_id { 1U } else { 0U }) }
+      Prim(Byte | UInt16 | UInt64) => @graft.quote! { self.$field_id.to_uint() }
+      Prim(Int16) =>
+        @graft.quote! { self.$field_id.to_int().reinterpret_as_uint() }
+      Prim(Int) => @graft.quote! { self.$field_id.reinterpret_as_uint() }
+      Prim(Int64) =>
+        @graft.quote! { self.$field_id.reinterpret_as_uint64().to_uint() }
+      Named(tr, args) if args.is_empty() && tr.name == "Int32" =>
+        @graft.quote! { self.$field_id.reinterpret_as_uint() }
+      _ => @graft.quote! { self.$field_id }
+    }
+  }
+}
+
+///|
+fn extract_bits_quote(fshift : Int, width : Int, carrier : Int) -> @elab.Quote {
+  let mask = carrier_mask_quote(width, carrier)
+  if fshift == 0 {
+    @graft.quote! { (self.0 & $mask) }
+  } else {
+    @graft.quote! { ((self.0 >> $fshift) & $mask) }
+  }
+}
+
+///|
+fn from_carrier_bits_quote(
+  fshift : Int,
+  ty : @elab.Ty,
+  width : Int,
+  carrier : Int,
+) -> @elab.Quote {
+  let ext = extract_bits_quote(fshift, width, carrier)
+  if carrier == 64 {
+    match ty {
+      Prim(Bool) => @graft.quote! { ($ext) != 0UL }
+      Prim(Byte) => @graft.quote! { ($ext).to_byte() }
+      Prim(Int16) => {
+        let s = 32 - width
+        @graft.quote! { Int16::from_int((($ext).to_uint().reinterpret_as_int() << $s) >> $s) }
+      }
+      Prim(UInt16) => @graft.quote! { ($ext).to_uint().to_uint16() }
+      Prim(Int) =>
+        if width >= 32 {
+          @graft.quote! { ($ext).to_uint().reinterpret_as_int() }
+        } else {
+          let s = 32 - width
+          @graft.quote! { (($ext).to_uint().reinterpret_as_int() << $s) >> $s }
+        }
+      Prim(UInt) => @graft.quote! { ($ext).to_uint() }
+      Prim(Int64) =>
+        if width >= 64 {
+          @graft.quote! { ($ext).reinterpret_as_int64() }
+        } else {
+          let s = 64 - width
+          @graft.quote! { (($ext).reinterpret_as_int64() << $s) >> $s }
+        }
+      Named(tr, args) if args.is_empty() && tr.name == "Int32" =>
+        if width >= 32 {
+          @graft.quote! { ($ext).to_uint().reinterpret_as_int() }
+        } else {
+          let s = 32 - width
+          @graft.quote! { (($ext).to_uint().reinterpret_as_int() << $s) >> $s }
+        }
+      Named(tr, args) if args.is_empty() && tr.name == "UInt32" =>
+        @graft.quote! { ($ext).to_uint() }
+      _ => ext
+    }
+  } else {
+    match ty {
+      Prim(Bool) => @graft.quote! { ($ext) != 0U }
+      Prim(Byte) => @graft.quote! { ($ext).to_byte() }
+      Prim(Int16) => {
+        let s = 32 - width
+        @graft.quote! { Int16::from_int((($ext).reinterpret_as_int() << $s) >> $s) }
+      }
+      Prim(UInt16) => @graft.quote! { ($ext).to_uint16() }
+      Prim(Int) =>
+        if width >= 32 {
+          @graft.quote! { ($ext).reinterpret_as_int() }
+        } else {
+          let s = 32 - width
+          @graft.quote! { (($ext).reinterpret_as_int() << $s) >> $s }
+        }
+      Prim(Int64) => {
+        let s = 64 - width
+        @graft.quote! { (($ext).to_uint64().reinterpret_as_int64() << $s) >> $s }
+      }
+      Prim(UInt64) => @graft.quote! { ($ext).to_uint64() }
+      Named(tr, args) if args.is_empty() && tr.name == "Int32" =>
+        if width >= 32 {
+          @graft.quote! { ($ext).reinterpret_as_int() }
+        } else {
+          let s = 32 - width
+          @graft.quote! { (($ext).reinterpret_as_int() << $s) >> $s }
+        }
+      _ => ext
+    }
+  }
+}
+
+///|
+/// Compile-time `#@repr.bitfield(u32 | u64, [be | le], field=bits, ...)` macro
+/// generating an unboxed bit-packed `<Name>Bits` carrier with zero-branch
+/// pack/unpack (including two's-complement sign extension for signed fields),
+/// per-field accessors, and `impl Fixed` for direct wire read/write.
+#graft.decl_elab("bitfield", helpers=["bits"])
+pub fn macro_bitfield(
+  ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  guard site is Attr(target~, args~, span~, ..) else {
+    raise @elab.ElabFail::error(
+      "#@repr.bitfield requires a concrete struct declaration",
+      span=site.span(),
+    )
+  }
+  let decl = match target {
+    Struct(sv) => sv
+    Enum(ev) =>
+      raise @elab.ElabFail::error(
+        "#@repr.bitfield only applies to structs, got enum '\{ev.name}'",
+        span~,
+      )
+    _ =>
+      raise @elab.ElabFail::error(
+        "#@repr.bitfield requires a concrete struct declaration",
+        span~,
+      )
+  }
+  let name = decl.name
+  let is_pub = decl.vis.is_pub()
+  let type_params = decl.type_params
+  let fields = decl.fields
+  if !type_params.is_empty() {
+    raise @elab.ElabFail::error(
+      "#@repr.bitfield does not support generic structs",
+      span=if args.span.is_empty() { span } else { args.span },
+    )
+  }
+  if fields.is_empty() {
+    raise @elab.ElabFail::error(
+      "#@repr.bitfield requires at least one field",
+      span~,
+    )
+  }
+  let (carrier, big_endian, overrides, parsed) = parse_bitfield_opts(
+    args,
+    target,
+  )
+  let field_names : Map[String, Bool] = Map([])
+  for f in fields {
+    field_names[f.name] = true
+  }
+  for kv in overrides {
+    if !field_names.contains(kv.0) {
+      raise @elab.ElabFail::error(
+        "#@repr.bitfield on '\{name}': unknown field override '\{kv.0}'",
+        span~,
+      )
+    }
+  }
+  let layout : Array[(String, @elab.Span, @elab.Ty, Int, Int)] = []
+  let mut shift : Int = 0
+  for f in fields {
+    let fspan = if f.span.is_empty() { span } else { f.span }
+    let ty_src = f.ty.to_source()
+    guard bit_ty_max_width(f.ty) is Some(max_w) else {
+      raise @elab.ElabFail::error(
+        "#@repr.bitfield field '\{f.name}' has unsupported type '\{ty_src}'",
+        span=fspan,
+      )
+    }
+    let width_raw = match find_repr_attr(f.attrs, "bits") {
+      Some(attr) => Some(attr.args.raw.trim().to_owned())
+      None => overrides.get(f.name)
+    }
+    let width : Int = match width_raw {
+      Some(wr) =>
+        match @elab.parse_positive_int(wr) {
+          Some(w) => w
+          None =>
+            raise @elab.ElabFail::error(
+              "#@repr.bitfield field '\{f.name}' has invalid width '\{wr}'",
+              span=fspan,
+            )
+        }
+      None => max_w
+    }
+    if width > max_w {
+      raise @elab.ElabFail::error(
+        "#@repr.bitfield field '\{f.name}' width \{width} exceeds \{ty_src} capacity (\{max_w})",
+        span=fspan,
+      )
+    }
+    if shift + width > carrier {
+      raise @elab.ElabFail::error(
+        "#@repr.bitfield struct '\{name}' exceeds u\{carrier} (\{shift + width} bits at '\{f.name}')",
+        span=fspan,
+      )
+    }
+    layout.push((f.name, f.span, f.ty, width, shift))
+    shift = shift + width
+  }
+
+  let total_bits = shift
+  let carrier_ty_id = @elab.Ident::raw(
+    if carrier == 64 { "UInt64" } else { "UInt32" },
+  )
+  let byte_size = if carrier == 64 { 8 } else { 4 }
+  let rw_method_id = @elab.Ident::raw(
+    if carrier == 64 {
+      if big_endian { "u64_be" } else { "u64_le" }
+    } else if big_endian { "u32_be" } else { "u32_le" },
+  )
+  let packed = "\{name}Bits"
+  let name_id = @elab.Ident::raw(name, span=decl.span)
+  let packed_id = @elab.Ident::raw(packed, span=decl.span)
+  let layout_id = @elab.Ident::raw("__repr_layout_\{packed}")
+  let in_repr = ctx.pkg_name() == REPR_PKG
+  let layout_ty = repr_sym(in_repr, "Layout")
+  let fixed_tr = repr_sym(in_repr, "Fixed")
+  let items : Array[@elab.Quote] = []
+
+  items.push(
+    if is_pub {
+      @graft.quote! {
+        #derive(Eq, Debug)
+        pub struct $packed_id($carrier_ty_id)
+      }
+    } else {
+      @graft.quote! {
+        #warnings("-unused_value")
+        #derive(Eq, Debug)
+        struct $packed_id($carrier_ty_id)
+      }
+    },
+  )
+
+  items.push(
+    item_with_attrs(
+      is_pub,
+      @graft.quote! {
+        fn $packed_id::from_raw(raw : $carrier_ty_id) -> $packed_id {
+          $packed_id(raw)
+        }
+      },
+    ),
+  )
+  items.push(
+    item_with_attrs(
+      is_pub,
+      @graft.quote! {
+        fn $packed_id::raw(self : $packed_id) -> $carrier_ty_id {
+          self.0
+        }
+      },
+    ),
+  )
+  items.push(
+    item_with_attrs(
+      is_pub,
+      @graft.quote! {
+        fn $packed_id::bit_width() -> Int {
+          $total_bits
+        }
+      },
+    ),
+  )
+
+  for item in layout {
+    let (fname, fspan, fty, width, fshift) = item
+    let fid = @elab.Ident::raw(fname, span=fspan)
+    let body = from_carrier_bits_quote(fshift, fty, width, carrier)
+    items.push(
+      item_with_attrs(
+        is_pub,
+        inline_attr=true,
+        @graft.quote! {
+          fn $packed_id::$fid(self : $packed_id) -> $fty {
+            $body
+          }
+        },
+      ),
+    )
+  }
+
+  let pack_expr = if layout.is_empty() {
+    if carrier == 64 {
+      @graft.quote! { 0UL }
+    } else {
+      @graft.quote! { 0U }
+    }
+  } else {
+    let pack_terms : Array[@elab.Quote] = []
+    for item in layout {
+      let (fname, fspan, fty, width, fshift) = item
+      let fid = @elab.Ident::raw(fname, span=fspan)
+      let val = to_carrier_field_quote(fid, fty, carrier)
+      let mask = carrier_mask_quote(width, carrier)
+      let term = if fshift == 0 {
+        @graft.quote! { (($val) & $mask) }
+      } else {
+        @graft.quote! { ((($val) & $mask) << $fshift) }
+      }
+      pack_terms.push(term)
+    }
+    @graft.quote! { $*(pack_terms, " | ") }
+  }
+  items.push(
+    item_with_attrs(
+      is_pub,
+      inline_attr=true,
+      @graft.quote! {
+        fn $name_id::pack(self : $name_id) -> $packed_id {
+          $packed_id($pack_expr)
+        }
+      },
+    ),
+  )
+
+  let unpack_fields : Array[@elab.Quote] = []
+  for item in layout {
+    let (fname, fspan, _, _, _) = item
+    let fid = @elab.Ident::raw(fname, span=fspan)
+    unpack_fields.push(@graft.quote! { $fid: self.$fid(), })
+  }
+  items.push(
+    item_with_attrs(
+      is_pub,
+      inline_attr=true,
+      @graft.quote! {
+        fn $packed_id::unpack(self : $packed_id) -> $name_id {
+          {
+            $*(unpack_fields, "\n    ")
+          }
+        }
+      },
+    ),
+  )
+
+  let layout_let = @graft.quote! {
+    let $layout_id : $layout_ty = $layout_ty::const_new(
+      $byte_size,
+      align=$byte_size,
+    )
+  }
+  items.push(
+    if is_pub {
+      layout_let
+    } else {
+      @graft.quote! {
+        #warnings("-unused_value")
+        $layout_let
+      }
+    },
+  )
+
+  items.push(
+    item_with_attrs(
+      is_pub,
+      inline_attr=true,
+      @graft.quote! {
+        impl $fixed_tr for $packed_id with fn layout() {
+          $layout_id
+        }
+      },
+    ),
+  )
+  items.push(
+    item_with_attrs(
+      is_pub,
+      inline_attr=true,
+      @graft.quote! {
+        impl $fixed_tr for $packed_id with fn decode_fixed(r) {
+          $packed_id(r.$rw_method_id(0))
+        }
+      },
+    ),
+  )
+  items.push(
+    item_with_attrs(
+      is_pub,
+      inline_attr=true,
+      @graft.quote! {
+        impl $fixed_tr for $packed_id with fn encode_fixed(self, w) {
+          w.$rw_method_id(0, self.0)
+        }
+      },
+    ),
+  )
+
+  parsed.record_ide(ctx, target~)
+  let detail = "repr.bitfield u\{carrier} (\{total_bits} bits)"
+  @elab.DeclOut::items(@elab.Quote::items(items), detail~)
+}

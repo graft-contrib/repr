@@ -1,0 +1,428 @@
+///|
+/// Deterministic byte size and power-of-two alignment for a `Fixed` type.
+///
+/// Invariant: `size >= 0`, `is_power_of_two(align)`, and all layout arithmetic
+/// is checked in `Int64` against `0x7FFF_FFFFL`.
+#valtype
+#derive(Eq, Compare, Hash, Debug)
+struct Layout {
+  size : Int32
+  align : Int32
+}
+
+///|
+pub extend Layout with Eq::{equal}
+
+///|
+pub impl Show for Layout with fn output(self, logger) {
+  logger.write_string("Layout(size=\{self.size}, align=\{self.align})")
+}
+
+///|
+pub extend Layout with Show::{to_string}
+
+///|
+const ScalarLayouts = @repr_gen.scalar_layouts! {
+  u8: 1, 1;
+  bool: 1, 1;
+  i16: 2, 2;
+  u16: 2, 2;
+  i32: 4, 4;
+  u32: 4, 4;
+  char: 4, 4;
+  i64: 8, 8;
+  u64: 8, 8;
+  f32: 4, 4;
+  f64: 8, 8;
+}
+
+///|
+/// Returns `true` when `n` is a strictly positive power of two.
+pub fn is_power_of_two(n : Int32) -> Bool {
+  n > 0 && (n & (n - 1)) == 0
+}
+
+///|
+fn max_i32(a : Int32, b : Int32) -> Int32 {
+  if a >= b {
+    a
+  } else {
+    b
+  }
+}
+
+///|
+fn check_min_align(size : Int32, min_align : Int32) -> Unit raise ReprError {
+  guard is_power_of_two(min_align) else {
+    raise InvalidLayout(size~, align=min_align)
+  }
+}
+
+///|
+fn checked_end(offset : Int32, span : Int32) -> Int32 raise ReprError {
+  let end = offset.to_int64() + span.to_int64()
+  guard end <= 0x7FFF_FFFFL else { raise Overflow }
+  end.to_int()
+}
+
+///|
+fn step_c_field(cur : #(size : Int32, align : Int32), next : Layout) -> #(
+  size : Int32,
+  align : Int32,
+  offset : Int32,
+) raise ReprError {
+  let offset = align_up(cur.size, next.align)
+  let size = checked_end(offset, next.size)
+  let align = max_i32(cur.align, next.align)
+  #(size~, align~, offset~)
+}
+
+///|
+fn step_packed_field(cur_size : Int32, next : Layout) -> #(
+  size : Int32,
+  offset : Int32,
+) raise ReprError {
+  let offset = cur_size
+  let size = checked_end(offset, next.size)
+  #(size~, offset~)
+}
+
+///|
+/// Rounds a non-negative `value` up to the next multiple of `align` with
+/// full `Int64` overflow checking.
+pub fn align_up(value : Int32, align : Int32) -> Int32 raise ReprError {
+  guard value >= 0 && is_power_of_two(align) else {
+    raise InvalidLayout(size=value, align~)
+  }
+  let mask = align.to_int64() - 1L
+  let aligned = (value.to_int64() + mask) & mask.lnot()
+  guard aligned <= 0x7FFF_FFFFL else { raise Overflow }
+  aligned.to_int()
+}
+
+///|
+/// Returns the byte size of this layout.
+#inline
+pub fn Layout::size(self : Layout) -> Int32 {
+  self.size
+}
+
+///|
+/// Returns the power-of-two alignment of this layout.
+#inline
+pub fn Layout::align(self : Layout) -> Int32 {
+  self.align
+}
+
+///|
+/// Returns the array stride (`align_up(size, align)`) of this layout.
+pub fn Layout::stride(self : Layout) -> Int32 raise ReprError {
+  align_up(self.size, self.align)
+}
+
+///|
+/// Creates a validated `Layout` with non-negative `size` and power-of-two `align`.
+pub fn Layout::new(size : Int32, align~ : Int32 = 1) -> Layout raise ReprError {
+  guard size >= 0 && is_power_of_two(align) else {
+    raise InvalidLayout(size~, align~)
+  }
+  { size, align, }
+}
+
+///|
+/// Creates a `Layout` for a fixed-length raw byte array (`align = 1`).
+pub fn Layout::bytes(size : Int32) -> Layout raise ReprError {
+  Layout::new(size, align=1)
+}
+
+///|
+/// Creates a validated `Layout` for static top-level definitions.
+/// Aborts if `size < 0` or `align` is not a positive power of two.
+pub fn Layout::const_new(size : Int32, align~ : Int32 = 1) -> Layout {
+  Layout::new(size, align~) catch {
+    err => abort("invalid static Layout: \{err}")
+  }
+}
+
+///|
+/// Returns a copy of `self` with `size` rounded up to a multiple of `align`.
+pub fn Layout::pad_to_align(self : Layout) -> Layout raise ReprError {
+  { size: align_up(self.size, self.align), align: self.align, }
+}
+
+///|
+/// Returns the layout for `count` contiguous elements of `self`.
+pub fn Layout::array(self : Layout, count : Int32) -> Layout raise ReprError {
+  guard count >= 0 else { raise InvalidLength(count) }
+  let stride = align_up(self.size, self.align)
+  let total = stride.to_int64() * count.to_int64()
+  guard total <= 0x7FFF_FFFFL else { raise Overflow }
+  { size: total.to_int(), align: self.align, }
+}
+
+///|
+/// Computes the C11 layout for a struct with a flexible array member (FAM):
+/// `header` followed by `count` contiguous elements of `elem`.
+/// Returns `(total_layout, elems_offset)` with tail padding rounded to `total_layout.align`.
+pub fn Layout::fam(header : Layout, elem : Layout, count : Int32) -> (
+  Layout,
+  Int32,
+) raise ReprError {
+  guard count >= 0 else { raise InvalidLength(count) }
+  let elems_off = align_up(header.size, elem.align)
+  let elem_stride = align_up(elem.size, elem.align)
+  let tail_bytes = elem_stride.to_int64() * count.to_int64()
+  let end = elems_off.to_int64() + tail_bytes
+  guard end <= 0x7FFF_FFFFL else { raise Overflow }
+  let align = max_i32(header.align, elem.align)
+  let total_size = align_up(end.to_int(), align)
+  ({ size: total_size, align, }, elems_off)
+}
+
+///|
+/// Static top-level convenience helper for `Layout::array`.
+/// Aborts only if `count < 0` or the resulting size overflows `Int32`.
+pub fn Layout::const_array(self : Layout, count : Int32) -> Layout {
+  self.array(count) catch {
+    err => abort("invalid static Layout::array: \{err}")
+  }
+}
+
+///|
+/// Returns a layout with minimum alignment `min_align` and tail padding.
+pub fn Layout::with_min_align(
+  self : Layout,
+  min_align : Int32,
+) -> Layout raise ReprError {
+  check_min_align(self.size, min_align)
+  let align = max_i32(self.align, min_align)
+  { size: align_up(self.size, align), align, }
+}
+
+///|
+/// Appends a field with layout `next` using C ABI natural alignment.
+/// Returns `(combined_layout, field_offset)`.
+pub fn Layout::append_c(self : Layout, next : Layout) -> (
+  Layout,
+  Int32,
+) raise ReprError {
+  let step = step_c_field(#(size = self.size, align = self.align), next)
+  ({ size: step.size, align: step.align, }, step.offset)
+}
+
+///|
+/// Appends a field with layout `next` using packed layout (zero padding, align 1).
+/// Returns `(combined_layout, field_offset)`.
+pub fn Layout::append_packed(self : Layout, next : Layout) -> (
+  Layout,
+  Int32,
+) raise ReprError {
+  let step = step_packed_field(self.size, next)
+  ({ size: step.size, align: 1, }, step.offset)
+}
+
+///|
+/// Precomputed layout and per-field byte offsets for an arbitrary-arity
+/// C ABI, packed, or union struct.
+#derive(Eq, Debug)
+struct StructLayout {
+  layout : Layout
+  offsets : ReadOnlyArray[Int32]
+}
+
+///|
+pub extend StructLayout with Eq::{equal}
+
+///|
+fn build_c_struct(
+  fields : ArrayView[Layout],
+  min_align : Int32,
+) -> StructLayout raise ReprError {
+  check_min_align(0, min_align)
+  let offsets : Array[Int32] = Array(capacity=fields.length())
+  let mut cur : #(size : Int32, align : Int32) = #(size = 0, align = min_align)
+  for f in fields {
+    let step = step_c_field(cur, f)
+    offsets.push(step.offset)
+    cur = #(size = step.size, align = step.align)
+  }
+  let final_layout = Layout::{
+    size: cur.size,
+    align: cur.align,
+  }.pad_to_align()
+  { layout: final_layout, offsets: ReadOnlyArray::from_array(offsets), }
+}
+
+///|
+fn build_union_c_struct(
+  fields : ArrayView[Layout],
+  min_align : Int32,
+) -> StructLayout raise ReprError {
+  check_min_align(0, min_align)
+  let offsets : Array[Int32] = Array(capacity=fields.length())
+  let mut acc : #(size : Int32, align : Int32) = #(size = 0, align = min_align)
+  for f in fields {
+    offsets.push(0)
+    acc = #(
+      size = max_i32(acc.size, f.size),
+      align = max_i32(acc.align, f.align),
+    )
+  }
+  let final_layout = Layout::{
+    size: acc.size,
+    align: acc.align,
+  }.pad_to_align()
+  { layout: final_layout, offsets: ReadOnlyArray::from_array(offsets), }
+}
+
+///|
+/// Computes a C11-compatible struct layout with natural field alignment,
+/// optional minimum alignment `min_align`, and tail padding.
+pub fn StructLayout::c(
+  fields : ArrayView[Layout],
+  min_align~ : Int32 = 1,
+) -> StructLayout raise ReprError {
+  build_c_struct(fields, min_align)
+}
+
+///|
+/// Computes a packed struct layout (zero inter-field or tail padding, `align = 1`).
+pub fn StructLayout::packed(
+  fields : ArrayView[Layout],
+) -> StructLayout raise ReprError {
+  let offsets : Array[Int32] = Array(capacity=fields.length())
+  let mut size = 0
+  for f in fields {
+    let step = step_packed_field(size, f)
+    offsets.push(step.offset)
+    size = step.size
+  }
+  { layout: { size, align: 1, }, offsets: ReadOnlyArray::from_array(offsets), }
+}
+
+///|
+/// Computes a C11-compatible union layout (all field offsets `0`, max size,
+/// max alignment rounded up to tail padding).
+pub fn StructLayout::union_c(
+  fields : ArrayView[Layout],
+  min_align~ : Int32 = 1,
+) -> StructLayout raise ReprError {
+  build_union_c_struct(fields, min_align)
+}
+
+///|
+/// Static top-level convenience constructor for `StructLayout::c`.
+/// Aborts only if the static definition is invalid or overflows `Int32`.
+pub fn StructLayout::const_c(
+  fields : ArrayView[Layout],
+  min_align~ : Int32 = 1,
+) -> StructLayout {
+  StructLayout::c(fields, min_align~) catch {
+    err => abort("invalid static StructLayout::c: \{err}")
+  }
+}
+
+///|
+/// Static top-level convenience constructor for `StructLayout::packed`.
+/// Aborts only if the static definition is invalid or overflows `Int32`.
+pub fn StructLayout::const_packed(fields : ArrayView[Layout]) -> StructLayout {
+  StructLayout::packed(fields) catch {
+    err => abort("invalid static StructLayout::packed: \{err}")
+  }
+}
+
+///|
+/// Static top-level convenience constructor for `StructLayout::union_c`.
+/// Aborts only if the static definition is invalid or overflows `Int32`.
+pub fn StructLayout::const_union_c(
+  fields : ArrayView[Layout],
+  min_align~ : Int32 = 1,
+) -> StructLayout {
+  StructLayout::union_c(fields, min_align~) catch {
+    err => abort("invalid static StructLayout::union_c: \{err}")
+  }
+}
+
+///|
+/// Returns the overall `Layout` (`size`, `align`) of this struct.
+pub fn StructLayout::layout(self : StructLayout) -> Layout {
+  self.layout
+}
+
+///|
+/// Returns the number of fields in this struct layout.
+pub fn StructLayout::field_count(self : StructLayout) -> Int32 {
+  self.offsets.length()
+}
+
+///|
+/// Returns the byte offset of field `index`.
+pub fn StructLayout::offset(
+  self : StructLayout,
+  index : Int32,
+) -> Int32 raise ReprError {
+  let count = self.offsets.length()
+  guard index >= 0 && index < count else {
+    raise OutOfBounds(offset=index, need=1, available=count)
+  }
+  self.offsets[index]
+}
+
+///|
+/// Precomputed layout for a discriminated tagged union (`tag` + `union(variants)`).
+#derive(Eq, Debug)
+struct TaggedUnionLayout {
+  layout : Layout
+  payload_offset : Int32
+  payload_size : Int32
+}
+
+///|
+pub extend TaggedUnionLayout with Eq::{equal}
+
+///|
+/// Computes a C11-aligned tagged union layout (`tag` followed by aligned union of `variants`).
+pub fn TaggedUnionLayout::c(
+  tag : Layout,
+  variants : ArrayView[Layout],
+  min_align~ : Int32 = 1,
+) -> TaggedUnionLayout raise ReprError {
+  let u = build_union_c_struct(variants, min_align)
+  let (combined, payload_off) = tag.append_c(u.layout)
+  let final_layout = combined.with_min_align(max_i32(combined.align, min_align))
+  {
+    layout: final_layout,
+    payload_offset: payload_off,
+    payload_size: u.layout.size,
+  }
+}
+
+///|
+/// Computes a packed tagged union layout (zero inter-field or tail padding).
+pub fn TaggedUnionLayout::packed(
+  tag : Layout,
+  variants : ArrayView[Layout],
+) -> TaggedUnionLayout raise ReprError {
+  let mut max_size = 0
+  for v in variants {
+    max_size = max_i32(max_size, v.size)
+  }
+  let u = Layout::{ size: max_size, align: 1, }
+  let (combined, payload_off) = tag.append_packed(u)
+  { layout: combined, payload_offset: payload_off, payload_size: max_size, }
+}
+
+///|
+pub fn TaggedUnionLayout::layout(self : TaggedUnionLayout) -> Layout {
+  self.layout
+}
+
+///|
+pub fn TaggedUnionLayout::payload_offset(self : TaggedUnionLayout) -> Int32 {
+  self.payload_offset
+}
+
+///|
+pub fn TaggedUnionLayout::payload_size(self : TaggedUnionLayout) -> Int32 {
+  self.payload_size
+}

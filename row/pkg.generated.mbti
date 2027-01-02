@@ -1,0 +1,37 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/repr/row"
+
+import {
+  "graft-contrib/repr",
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn[T : @repr.EndianFixed] read_endian_at(@repr.ReadSlice, Int32, ByteOrder) -> T raise @repr.ReprError
+
+pub fn read_u16_endian(@repr.ReadSlice, Int32, ByteOrder) -> UInt16 raise @repr.ReprError
+
+pub fn read_u32_endian(@repr.ReadSlice, Int32, ByteOrder) -> UInt32 raise @repr.ReprError
+
+pub fn read_u64_endian(@repr.ReadSlice, Int32, ByteOrder) -> UInt64 raise @repr.ReprError
+
+pub fn[T : @repr.EndianFixed] write_endian_at(@repr.WriteSlice, Int32, T, ByteOrder) -> Unit raise @repr.ReprError
+
+pub fn write_u16_endian(@repr.WriteSlice, Int32, UInt16, ByteOrder) -> Unit raise @repr.ReprError
+
+pub fn write_u32_endian(@repr.WriteSlice, Int32, UInt32, ByteOrder) -> Unit raise @repr.ReprError
+
+pub fn write_u64_endian(@repr.WriteSlice, Int32, UInt64, ByteOrder) -> Unit raise @repr.ReprError
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum ByteOrder {
+  Little
+  Big
+}
+
+// Type aliases
+
+// Traits

@@ -1,0 +1,7 @@
+// Public API exposes Graft-only layout match types, const generics, NamedTuple/Tuple/All constraints, and using(ByteOrder).
+mbt_compat = "off"
+
+uses {
+  "graft-contrib/repr",
+  "graft-lang/std/tuple",
+}

@@ -1,0 +1,263 @@
+///|
+/// Deterministic fixed-size memory layout trait.
+///
+/// Implementers receive a pre-validated `ReadSlice` or `WriteSlice` sliced to
+/// exact `T::layout().size()` bytes, preventing truncated reads, partial writes,
+/// and offset overflows.
+pub(open) trait Fixed {
+  fn layout() -> Layout
+  fn decode_fixed(ReadSlice) -> Self raise ReprError
+  fn encode_fixed(Self, WriteSlice) -> Unit raise ReprError
+}
+
+///|
+/// Helper trait implemented by endian-aware scalars for `Be[T]` / `Le[T]`.
+pub(open) trait EndianFixed: Fixed {
+  fn decode_be_fixed(ReadSlice) -> Self raise ReprError
+  fn encode_be_fixed(Self, WriteSlice) -> Unit raise ReprError
+}
+
+///|
+/// Zero-cost type proxy for querying a `Fixed` type's layout without a value.
+#warnings("-unused_type_variable")
+pub(all) enum Type[T] {
+  Type
+}
+
+///|
+pub fn[T : Fixed] Type::layout(self : Type[T]) -> Layout {
+  ignore(self)
+  T::layout()
+}
+
+///|
+pub fn[T : Fixed] Type::size(self : Type[T]) -> Int32 {
+  ignore(self)
+  T::layout().size
+}
+
+///|
+pub fn[T : Fixed] Type::align(self : Type[T]) -> Int32 {
+  ignore(self)
+  T::layout().align
+}
+
+///|
+pub fn[T : Fixed] layout_of_val(val : T) -> Layout {
+  ignore(val)
+  T::layout()
+}
+
+///|
+pub fn[T : Fixed] size_of_val(val : T) -> Int32 {
+  ignore(val)
+  T::layout().size
+}
+
+///|
+pub fn[T : Fixed] align_of_val(val : T) -> Int32 {
+  ignore(val)
+  T::layout().align
+}
+
+///|
+fn fam_geometry(header : Layout, elem : Layout, count : Int32) -> #(
+  total_size : Int32,
+  elems_off : Int32,
+  elem_stride : Int32,
+  elems_len : Int32,
+) raise ReprError {
+  let (total, elems_off) = Layout::fam(header, elem, count)
+  let elem_stride = align_up(elem.size(), elem.align())
+  let elems_len_i64 = elem_stride.to_int64() * count.to_int64()
+  guard elems_len_i64 <= 0x7FFF_FFFFL else { raise Overflow }
+  #(
+    total_size = total.size(),
+    elems_off~,
+    elem_stride~,
+    elems_len = elems_len_i64.to_int(),
+  )
+}
+
+///|
+fn[E : Fixed] write_fam_elems(
+  ws : WriteSlice,
+  elems_off : Int32,
+  elem_stride : Int32,
+  elems : ArrayView[E],
+) -> Unit raise ReprError {
+  for i in 0..<elems.length() {
+    ws.fixed(elems_off + i * elem_stride, elems[i])
+  }
+}
+
+///|
+/// Decodes a `Fixed` value from `view` starting at `offset`, pre-validating
+/// the full `T::layout().size()` byte range upfront.
+#inline
+pub fn[T : Fixed] read_fixed(
+  view : BytesView,
+  offset~ : Int32 = 0,
+) -> T raise ReprError {
+  let size = T::layout().size
+  let slice = ReadSlice::from_view(view).sub(offset, size)
+  T::decode_fixed(slice)
+}
+
+///|
+/// Decodes a `Fixed` value from `view`, requiring exact length equality with
+/// `T::layout().size()`.
+#inline
+pub fn[T : Fixed] read_fixed_exact(view : BytesView) -> T raise ReprError {
+  let size = T::layout().size
+  let len = view.length()
+  if len < size {
+    raise OutOfBounds(offset=0, need=size, available=len)
+  }
+  if len > size {
+    raise TrailingBytes(len - size)
+  }
+  T::decode_fixed(ReadSlice::from_view(view))
+}
+
+///|
+/// Zero-copy decode of a `Fixed` value directly from a `FixedArray[Byte]`.
+#inline
+pub fn[T : Fixed] read_fixed_from_array(
+  arr : FixedArray[Byte],
+  offset~ : Int32 = 0,
+) -> T raise ReprError {
+  let size = T::layout().size
+  let slice = ReadSlice::from_array(arr, offset~, length=size)
+  T::decode_fixed(slice)
+}
+
+///|
+/// Atomically bounds-checks and encodes `value` into `dst[offset..offset+size]`.
+#inline
+pub fn[T : Fixed] write_fixed(
+  dst : FixedArray[Byte],
+  offset : Int32,
+  value : T,
+) -> Unit raise ReprError {
+  let size = T::layout().size
+  let slice = WriteSlice::from_array(dst, offset~, length=size)
+  T::encode_fixed(value, slice)
+}
+
+///|
+/// Encodes a `Fixed` value into a freshly allocated exact-sized `Bytes` buffer.
+#inline
+pub fn[T : Fixed] encode_fixed_bytes(value : T) -> Bytes raise ReprError {
+  let size = T::layout().size
+  let arr = FixedArray::make(size, b'\x00')
+  let slice = WriteSlice::from_array(arr, length=size)
+  T::encode_fixed(value, slice)
+  // SAFETY: `arr` is freshly allocated locally and never escapes mutably.
+  arr.unsafe_reinterpret_as_bytes()
+}
+
+///|
+/// Decodes a `Fixed` value from `bytes` at `offset` (default `0`).
+#inline
+pub fn[T : Fixed] decode_fixed_bytes(
+  bytes : Bytes,
+  offset~ : Int32 = 0,
+) -> T raise ReprError {
+  read_fixed(bytes[:], offset~)
+}
+
+///|
+/// Decodes a `Fixed` value from `bytes`, rejecting any trailing bytes.
+#inline
+pub fn[T : Fixed] decode_fixed_bytes_exact(bytes : Bytes) -> T raise ReprError {
+  read_fixed_exact(bytes[:])
+}
+
+///|
+/// Validates that `view` encodes a valid `T` without returning a decoded copy.
+#inline
+pub fn[T : Fixed] validate_fixed(
+  _ty : Type[T],
+  view : BytesView,
+) -> Unit raise ReprError {
+  let _ : T = read_fixed_exact(view)
+}
+
+///|
+/// Decodes a C11 flexible-array-member payload (`header` + `count` elements of `E`)
+/// without copying the trailing element slice.
+pub fn[H : Fixed, E : Fixed] split_fam(view : BytesView, count : Int32) -> (
+  H,
+  FixedSlice[E],
+) raise ReprError {
+  let geom = fam_geometry(H::layout(), E::layout(), count)
+  guard view.length() >= geom.total_size else {
+    raise OutOfBounds(offset=0, need=geom.total_size, available=view.length())
+  }
+  let hdr : H = read_fixed(view, offset=0)
+  let slice : FixedSlice[E] = FixedSlice::from_view(
+    view[geom.elems_off:geom.elems_off + geom.elems_len],
+  )
+  (hdr, slice)
+}
+
+///|
+/// Encodes a C11 flexible-array-member payload (`header` + contiguous `elems`)
+/// with deterministic zero-padding between header and elements and in tail padding.
+pub fn[H : Fixed, E : Fixed] encode_fam(
+  header : H,
+  elems : ArrayView[E],
+) -> Bytes raise ReprError {
+  let geom = fam_geometry(H::layout(), E::layout(), elems.length())
+  let arr = FixedArray::make(geom.total_size, b'\x00')
+  let ws = WriteSlice::from_array(arr, length=geom.total_size)
+  ws.fixed(0, header)
+  if !elems.is_empty() {
+    write_fam_elems(ws, geom.elems_off, geom.elem_stride, elems)
+  }
+  arr.unsafe_reinterpret_as_bytes()
+}
+
+// `Le[T]` and `Transparent[T]` wrappers generated by `repr/internal/macros`.
+const FixedWrappers = @repr_gen.fixed_wrappers! {
+  Le;
+  Transparent;
+}
+
+///|
+/// Explicit big-endian wrapper.
+#derive(Eq, Debug)
+pub(all) struct Be[T](T)
+
+///|
+fn[T : Fixed] fixed_layout_of(_ : T?) -> Layout {
+  T::layout()
+}
+
+///|
+pub impl[T : EndianFixed] Fixed for Be[T] with fn layout() {
+  fixed_layout_of((None : T?))
+}
+
+///|
+pub impl[T : EndianFixed] Fixed for Be[T] with fn decode_fixed(r) {
+  Be(EndianFixed::decode_be_fixed(r))
+}
+
+///|
+pub impl[T : EndianFixed] Fixed for Be[T] with fn encode_fixed(self, w) {
+  let Be(inner) = self
+  EndianFixed::encode_be_fixed(inner, w)
+}
+
+///|
+pub impl[T : Wire] Wire for Be[T] with fn encode(self, w) {
+  let Be(inner) = self
+  Wire::encode(inner, w)
+}
+
+///|
+pub impl[T : Wire] Wire for Be[T] with fn decode(r) {
+  Be(Wire::decode(r))
+}
